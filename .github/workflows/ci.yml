@@ -124,6 +124,10 @@ jobs:
         uses: docker://ghcr.io/gitleaks/gitleaks:v8.24.3
         with:
           args: git --redact --log-opts=--all
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: safe.directory
+          GIT_CONFIG_VALUE_0: /github/workspace
 
       - name: No files that must never be committed
         run: |
