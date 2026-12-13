@@ -1,0 +1,643 @@
+"""Surveillance for agriculture officials: where problems are, how the system is
+performing in the field, what the weather is doing to risk — and the two levers
+the office actually pulls: sweep the risk rules, and route the case backlog.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter, defaultdict
+from datetime import UTC, date, datetime, timedelta
+
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, joinedload, load_only
+
+from app import auth, config, geo, office, services
+from app.limits import limit
+from app.db import get_db
+from app.engine import vision
+from app.kb import KB, get_kb, tr
+from app.models import Advisory, Alert, Case, Confirmation, Diagnosis, ExpertProfile, Farm, Problem, User
+
+router = APIRouter(prefix="/api/officials", tags=["officials"],
+                   dependencies=[Depends(auth.require("expert")), Depends(auth.require_verified)])
+
+
+@router.get("/summary")
+def summary(request: Request, lang: str = "en", db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    # Every other endpoint here splits the demo farms from the real ones; this
+    # one read both and summed them, so the dashboard's headline counted demo
+    # cases a district does not have while the queue beside it, correctly
+    # filtered, showed fewer. One side of the line at a time.
+    demo = _demo(request, db)
+    farms = db.scalars(select(Farm).where(Farm.is_demo.is_(demo))).all()
+    farm_ids = {f.id for f in farms}
+    problems = db.scalars(select(Problem).join(Farm, Farm.id == Problem.farm_id)
+                          .where(Farm.is_demo.is_(demo))).all()
+    problem_ids = {p.id for p in problems}
+
+    def on_this_side(model, *options):
+        """Rows belonging to the farms this dashboard is about, filtered by the
+        database rather than by reading every row of the table into Python."""
+        q = (select(model).join(Problem, Problem.id == model.problem_id)
+             .join(Farm, Farm.id == Problem.farm_id).where(Farm.is_demo.is_(demo)))
+        return db.scalars(q.options(*options) if options else q).all()
+
+    # Only the columns this summary counts. Diagnosis.topk and Alert.reason /
+    # tasks are JSON blobs, and parsing seven hundred of them to count their
+    # outcomes was most of the two seconds this endpoint used to take.
+    diags = on_this_side(Diagnosis, load_only(Diagnosis.problem_id, Diagnosis.gate_outcome,
+                                              Diagnosis.gate_reason))
+    cases = on_this_side(Case)
+    confs = on_this_side(Confirmation)
+    alerts = db.scalars(select(Alert).join(Farm, Farm.id == Alert.farm_id)
+                        .where(Farm.is_demo.is_(demo))
+                        .options(load_only(Alert.farm_id, Alert.level, Alert.outcome,
+                                           Alert.trigger, Alert.issued_on, Alert.target))).all()
+    advised = {a.problem_id for a in on_this_side(Advisory)}
+    confirmed_problems = {c.problem_id for c in confs}
+
+    gate_outcomes = Counter(d.gate_outcome for d in diags)
+    reasons = Counter(d.gate_reason for d in diags if d.gate_outcome == "escalate")
+    verdicts = Counter(c.verdict for c in confs)
+    n_conf = verdicts["confirmed"] + verdicts["corrected"]
+
+    acc: dict[str, Counter] = defaultdict(Counter)
+    for c in confs:
+        if c.model_label:
+            acc[c.model_label][c.verdict] += 1
+
+    farm_by_id = {f.id: f for f in farms}
+    by_district: dict[str, Counter] = defaultdict(Counter)
+    for f in farms:
+        by_district[f.district]["farms"] += 1
+    targets: dict[str, Counter] = defaultdict(Counter)
+    for p in problems:
+        if not p.target or p.target.endswith("_healthy"):
+            continue
+        d = farm_by_id[p.farm_id].district
+        if p.id in confirmed_problems:
+            by_district[d]["confirmed"] += 1
+            targets[p.target]["confirmed"] += 1
+        elif p.id in advised:
+            by_district[d]["suspected"] += 1
+            targets[p.target]["suspected"] += 1
+    for c in cases:
+        if c.status == "open":
+            p = db.get(Problem, c.problem_id)
+            by_district[farm_by_id[p.farm_id].district]["open_cases"] += 1
+    for a in alerts:
+        if a.outcome is None and a.level == "high":
+            by_district[farm_by_id[a.farm_id].district]["active_high_alerts"] += 1
+
+    answered = [a for a in alerts if a.outcome in ("nothing_found", "found")]
+    return {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "includes_demo_data": demo,
+        "model": vision.model_status(),
+        "totals": {
+            # Fields with a crop in the ground. A harvested one is still the
+            # farmer's field, but it is not something a district is watching
+            # this week, and counting it made the number mean nothing.
+            "farms": sum(f.status == "growing" for f in farms),
+            "farms_registered": len(farms),
+            "diagnoses": len(diags),
+            "open_cases": sum(c.status == "open" for c in cases),
+            "resolved_cases": sum(c.status == "resolved" for c in cases),
+            "confirmed": verdicts["confirmed"],
+            "corrected": verdicts["corrected"],
+            "field_accuracy": round(verdicts["confirmed"] / n_conf, 3) if n_conf else None,
+            "alerts_issued": len(alerts),
+            "alerts_answered": len(answered),
+            "alerts_found": sum(a.outcome == "found" for a in answered),
+            "referred_to_lab": sum(c.referred_to_lab for c in confs),
+        },
+        "gate_outcomes": dict(gate_outcomes),
+        "escalation_reasons": dict(reasons),
+        "alerts_by_trigger": dict(Counter(a.trigger for a in alerts)),
+        "by_district": sorted(
+            [{"district": d, **{k: v.get(k, 0) for k in
+              ("farms", "confirmed", "suspected", "open_cases", "active_high_alerts")}}
+             for d, v in by_district.items()],
+            key=lambda r: (-r["confirmed"], -r["suspected"], r["district"]),
+        ),
+        "top_targets": sorted(
+            [{"target": t, "name": tr(kb.targets[t]["names"], lang), "crop": kb.targets[t]["crop"],
+              "confirmed": v["confirmed"], "suspected": v["suspected"]}
+             for t, v in targets.items() if t in kb.targets],
+            key=lambda r: (-r["confirmed"], -r["suspected"]),
+        ),
+        "accuracy_by_label": sorted(
+            [{"model_label": t, "name": tr(kb.targets[t]["names"], lang) if t in kb.targets else t,
+              "confirmed": v["confirmed"], "corrected": v["corrected"]} for t, v in acc.items()],
+            key=lambda r: -(r["confirmed"] + r["corrected"]),
+        ),
+    }
+
+
+@router.get("/hotspots")
+def hotspots(request: Request, days: int = 45, lang: str = "en",
+             db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    # A pin carries a farmer's name and the coordinates of their field. The
+    # demo line decides whose: a demo viewer sees the seeded farms, never a
+    # real farmer, and a district officer is never shown a demo pin as a case.
+    me = _me(request, db)
+    demo = bool(me and me.is_demo)
+    boss = services.is_supervisor(db, me)
+    since = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=days)
+    confs = {c.problem_id: c for c in db.scalars(select(Confirmation)).all()}
+    advised = {a.problem_id for a in db.scalars(select(Advisory)).all()}
+    open_case = {c.problem_id for c in db.scalars(select(Case).where(Case.status == "open")).all()}
+    points = []
+    for p in db.scalars(select(Problem).options(joinedload(Problem.farm))
+                        .join(Farm, Farm.id == Problem.farm_id)
+                        .where(Problem.opened_at >= since, Farm.is_demo.is_(demo),
+                               # A hotspot is where the disease is now. A problem
+                               # from a season that has since been closed is history,
+                               # and sending scouts to it wastes the scarcest thing
+                               # the district has.
+                               Problem.season_no == Farm.season_no)).all():
+        f = p.farm
+        if p.id in confs:
+            status, target = "confirmed", confs[p.id].final_label
+        elif p.id in open_case:
+            status, target = "awaiting_expert", p.target
+        elif p.id in advised:
+            status, target = "suspected", p.target
+        else:
+            continue
+        if target and target.endswith("_healthy"):
+            continue
+        # A pin nobody can open is a picture, so it carries the field it stands
+        # for — but only for someone who may open that field. For an officer the
+        # map is the shape of an outbreak, not a list of their neighbours.
+        identify = boss or auth.can_open_farm(me, f, db)
+        points.append({
+            "problem_id": p.id, "lat": f.lat, "lon": f.lon, "district": f.district, "crop": f.crop,
+            "target": target, "name": tr(kb.targets[target]["names"], lang) if target in kb.targets else None,
+            "status": status, "on": p.opened_at.date().isoformat() if p.opened_at else None,
+            "farm_id": f.id if identify else None,
+            "farmer_name": f.farmer_name if identify else None,
+        })
+    # The alert layer of the same map: these carry a field's coordinates too,
+    # so they follow the same line as the pins above.
+    farms = {f.id: f for f in db.scalars(select(Farm).where(Farm.is_demo.is_(demo))).all()}
+    alerts = [
+        {"lat": farms[a.farm_id].lat, "lon": farms[a.farm_id].lon, "district": farms[a.farm_id].district,
+         "target": a.target, "name": tr(kb.targets[a.target]["names"], lang), "level": a.level,
+         "trigger": a.trigger}
+        for a in db.scalars(select(Alert).join(Farm, Farm.id == Alert.farm_id)
+                            .where(Alert.outcome.is_(None), Farm.is_demo.is_(demo),
+                                   # This season, and a crop still in the ground: an
+                                   # officer must not be sent to a field that was cut
+                                   # last week.
+                                   Alert.season_no == Farm.season_no,
+                                   Farm.status == "growing",
+                                   Alert.issued_on >= date.today() - timedelta(days=7))).all()
+    ]
+    return {"points": points, "active_alerts": alerts, "radius_km": services.SPREAD_RADIUS_KM}
+
+def _read_kb(name: str) -> dict:
+    path = services.KB_DIR / name
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def _join(older: list, newer: list) -> list:
+    """Two [year, value] series as one, the newer source winning a shared year."""
+    out = dict(map(tuple, older))
+    out.update(map(tuple, newer))
+    return [[y, v] for y, v in sorted(out.items())]
+
+
+@router.get("/pesticides")
+def pesticide_baseline(request: Request, db: Session = Depends(get_db), state: str | None = None):
+    """State pesticide use, the baseline that 'more targeted pesticide use' is
+    measured against, with the state's estimated demand and what is sprayed
+    nationally.
+
+    Two sources, one series: MoSPI ENVSTATS for 2014-15 to 2020-21 and the
+    DPPQS Statistical Database, which MoSPI republishes, for 2021-22 on — the
+    years both carry agree to the tonne, and DPPQS wins where they meet.
+
+    Whose baseline: the state this officer works in, read off the districts
+    they cover. It was pinned to Maharashtra, so every officer in the country
+    was shown Maharashtra's tonnage as the number their work has to move.
+    """
+    state = state or next(iter(geo.states_of(_mine(request, db))), "Maharashtra")
+    mospi, ppqs = _read_kb("mospi_pesticides.json"), _read_kb("ppqs_pesticides.json")
+    if not mospi and not ppqs:
+        return {"available": False}
+    m_states, p_states = mospi.get("states", {}), ppqs.get("states", {})
+    names = set(m_states) | set(p_states)
+    chem = {n: _join(m_states.get(n, {}).get("chemical", []), p_states.get(n, {}).get("chemical", []))
+            for n in names}
+    bio = {n: _join(m_states.get(n, {}).get("bio", []), p_states.get(n, {}).get("bio", [])) for n in names}
+
+    # India's total for a year: DPPQS's own where it publishes one, else the
+    # sum of the states MoSPI reports.
+    summed: dict[str, float] = defaultdict(float)
+    for n in m_states:
+        for year, v in m_states[n].get("chemical", []):
+            summed[year] += v
+    india = _join(sorted(summed.items()), ppqs.get("national", {}).get("chemical", []))
+    india_by_year = dict(map(tuple, india))
+
+    mine = chem.get(state, [])
+    latest = mine[-1] if mine else None
+    # Ranked among the states that reported the same year: a state that did
+    # not report is not a state that used nothing.
+    ranking = sorted(((n, dict(map(tuple, s)).get(latest[0])) for n, s in chem.items() if latest),
+                     key=lambda kv: -(kv[1] or 0))
+    ranking = [(n, v) for n, v in ranking if v is not None]
+
+    p_mine = p_states.get(state, {})
+    partial = set(ppqs.get("partial_years", {}).get("by_pesticide", []))
+    groups = ppqs.get("national", {}).get("by_group", {})
+
+    def complete(series: list) -> list:
+        return [[y, v] for y, v in series if y not in partial]
+
+    sprayed = []
+    for gid, series in groups.items():
+        full = complete(series)
+        if len(full) >= 2 and gid in ("i", "f", "h", "bp"):
+            first, last = full[0], full[-1]
+            sprayed.append({"id": gid, "name": ppqs["groups"].get(gid, gid), "series": full,
+                            "change_pct": round(100 * (last[1] - first[1]) / first[1]) if first[1] else None})
+    top = sorted(
+        ({"name": x["name"], "group": ppqs["groups"].get(x["group"], x["group"]), "series": complete(x["series"])}
+         for x in ppqs.get("pesticides", []) if x["group"] in ("i", "f", "h") and complete(x["series"])),
+        key=lambda x: -x["series"][-1][1],
+    )[:6]
+
+    return {
+        "available": True,
+        "state": state,
+        "source": ppqs.get("_source") or mospi.get("_source", ""),
+        "earlier_source": mospi.get("_source") if ppqs else None,
+        "unit_note": "Tonnes, technical grade or formulation, as the states report them.",
+        "fetched": ppqs.get("_fetched"),
+        "chemical": mine,
+        "bio": bio.get(state, []),
+        "india_chemical": india,
+        "latest_share_pct": round(100 * latest[1] / india_by_year[latest[0]], 1)
+        if latest and india_by_year.get(latest[0]) else None,
+        "rank": next((i + 1 for i, (n, _) in enumerate(ranking) if n == state), None),
+        "states_ranked": len(ranking),
+        "demand": {
+            "chemical": p_mine.get("demand_chemical", []),
+            "bio": p_mine.get("demand_bio", []),
+            "projected": p_mine.get("projected"),
+            "unit": "tonnes of formulation (estimated)",
+            "note": "Demand is counted in formulation and use partly in technical grade, so the two are not "
+                    "compared.",
+        } if p_mine else None,
+        "sprayed": {
+            "groups": sprayed,
+            "top": top,
+            "note": "Indigenous pesticides only, all India; 2025-26 is left out because only 16 States/UTs "
+                    "had reported it.",
+        } if sprayed else None,
+    }
+
+
+@router.get("/outlook")
+def risk_outlook(request: Request, lang: str = "en",
+                 db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """Where each pest/disease is building, for planning preventive action:
+    open alerts from the last 7 days grouped by target, on the caller's side of
+    the demo line."""
+    demo = _demo(request, db)
+    since = date.today() - timedelta(days=7)
+    farms = {f.id: f for f in db.scalars(select(Farm).where(Farm.is_demo.is_(demo))).all()}
+    groups: dict[str, dict] = {}
+    for a in db.scalars(select(Alert).join(Farm, Farm.id == Alert.farm_id)
+                        .where(Alert.issued_on >= since, Farm.is_demo.is_(demo),
+                               # What is standing in the district this week, not what
+                               # was standing before the harvest.
+                               Alert.season_no == Farm.season_no,
+                               Farm.status == "growing")).all():
+        g = groups.setdefault(a.target, {
+            "target": a.target, "name": tr(kb.targets[a.target]["names"], lang),
+            "crop": kb.targets[a.target]["crop"], "farms": set(), "districts": set(),
+            "high": 0, "triggers": Counter(), "found": 0, "inspected": 0,
+        })
+        g["farms"].add(a.farm_id)
+        g["districts"].add(farms[a.farm_id].district)
+        g["high"] += a.level == "high"
+        g["triggers"][a.trigger] += 1
+        if a.outcome in ("found", "nothing_found"):
+            g["inspected"] += 1
+            g["found"] += a.outcome == "found"
+    rows = [
+        {**g, "farms": len(g["farms"]), "districts": sorted(g["districts"]), "triggers": dict(g["triggers"]),
+         # What to stock: ICAR biocontrols/varieties/lures for this target. Some
+         # (NRRI Tricho-cards) need a 45-day indent, so the outlook is when to order.
+         "icar_inputs": [kb.tech_view(x, lang) for x in kb.technologies_for(target=g["target"])
+                         if x["type"] in ("biocontrol", "variety", "monitoring")]}
+        for g in groups.values()
+    ]
+    return sorted(rows, key=lambda r: (-r["high"], -r["farms"]))
+
+
+@router.get("/kcc")
+def kcc(month: int | None = None, kb: KB = Depends(get_kb)):
+    """When and where farmers call the Kisan Call Centre about each pest group —
+    an independent check on the risk calendar, and where to expect calls."""
+    data = services.kcc_signals()
+    if not data:
+        return {"available": False}
+    m = month or date.today().month
+    groups = []
+    for g in data["groups"]:
+        names = [tr(kb.targets[t]["names"], "en") for t in g["targets"] if t in kb.targets]
+        groups.append({k: g[k] for k in ("id", "crop", "label", "calls", "month_share", "peak_months", "by_year")}
+                      | {"targets": g["targets"], "target_names": names, "top_districts": g["top_districts"][:5],
+                         "expected_this_month": round(g["calls"] * g["month_share"][str(m)]
+                                                      / max(1, data["years"][1] - data["years"][0] + 1))})
+    groups.sort(key=lambda g: -g["expected_this_month"])
+    return {"available": True, "month": m, "note": data["_note"], "source": data["source"], "years": data["years"],
+            "coverage": data["coverage"], "groups": groups}
+
+
+@router.get("/model")
+def model_card():
+    """Test-set report of the deployed model, straight from ml/artifacts/meta.json."""
+    status = vision.model_status()
+    meta_path = vision.ARTIFACTS / "meta.json"
+    if status["is_stub"] or not meta_path.exists():
+        return {"is_stub": True, "model_version": status["model_version"]}
+    meta = json.loads(meta_path.read_text())
+    keep = ("model_version", "backbone", "head", "img_size", "classes", "temperature", "trained_at",
+            "dataset", "split", "test", "gate_on_test", "benchmark", "quick")
+    return {"is_stub": False, **{k: meta.get(k) for k in keep}}
+
+
+@router.get("/workload", dependencies=[Depends(auth.require_supervisor)])
+def officer_workload(request: Request, db: Session = Depends(get_db)):
+    """Who is carrying what, so a supervisor can see a queue building up.
+
+    This one, /performance, /actions, /officers/pending and the weekly report
+    are the district's staffing: names, loads, how fast each desk clears and
+    how often it agreed with the model. Every verified officer could read all
+    of it. An officer needs their own desk and the farmer in front of them;
+    the rest is the office's business."""
+    demo = bool((me := auth.current_user(request, db)) and me.is_demo)
+    rows = services.workload(db, demo=demo)
+    unplaced = db.scalar(
+        select(func.count(Case.id)).join(Problem, Problem.id == Case.problem_id)
+        .join(Farm, Farm.id == Problem.farm_id)
+        .where(Case.status == "open", Case.assigned_to.is_(None), Farm.is_demo.is_(demo))) or 0
+    return {"officers": rows, "unassigned": unplaced,
+            "open_total": sum(r["open_cases"] for r in rows) + unplaced}
+
+
+@router.post("/cases/route", dependencies=[Depends(auth.require_supervisor)])
+def route_cases(request: Request, db: Session = Depends(get_db)):
+    """Give every unplaced open case to whichever officer is freest."""
+    me = auth.current_user(request, db)
+    out = services.route_unassigned(db, demo=bool(me and me.is_demo))
+    if out["assigned"]:
+        office.record(db, actor=me, action="route_backlog", subject="cases",
+                      detail={"assigned": out["assigned"]})
+        db.commit()
+    return out
+
+
+@router.post("/risk/run-all", dependencies=[Depends(auth.require_supervisor)])
+def run_all(request: Request, db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    # This one writes: a sweep run from a demo session was issuing real alerts
+    # to real farms, which a demo must never do.
+    demo = _demo(request, db)
+    results = [services.run_risk(db, kb, f)
+               for f in db.scalars(select(Farm).where(Farm.is_demo.is_(demo))).all()]
+    return {"farms": len(results), "alerts_issued": sum(len(r["issued"]) for r in results),
+            "weather_sources": dict(Counter(r["weather_source"] for r in results))}
+
+
+# --------------------------------------------------------------------------
+# What the office does, not just what it sees (app/office.py)
+# --------------------------------------------------------------------------
+
+def _me(request: Request, db: Session) -> User | None:
+    return auth.current_user(request, db)
+
+def _mine(request: Request, db: Session) -> list[str]:
+    """The districts the signed-in officer covers, empty when we have none."""
+    me = _me(request, db)
+    prof = db.get(ExpertProfile, me.id) if me else None
+    return list(prof.districts or []) if prof else []
+
+
+def _within_reach(request: Request, db: Session, asked: list[str]) -> list[str]:
+    """The districts this officer may actually address.
+
+    An advisory is a message to every farm of a crop in a district. Nothing
+    compared the list in the request against the patch the officer was verified
+    for, so one could send into a neighbouring district — or, by leaving the
+    list empty, to every farm of that crop everywhere. An officer with no
+    districts recorded has no patch to address, which is not the same as all of
+    them, so they are told rather than quietly given the lot.
+    """
+    if not config.AUTH_ENFORCE and _me(request, db) is None:
+        return asked   # auth off: the same allowance may_change_farm makes
+    mine = _mine(request, db)
+    if not mine:
+        raise HTTPException(403, "no districts are recorded against your post, so there is nobody to send to")
+    if not asked:
+        return mine
+    outside = sorted(set(asked) - set(mine))
+    if outside:
+        raise HTTPException(403, f"outside the districts you cover: {', '.join(outside)}")
+    return sorted(set(asked))
+
+
+def _demo(request: Request, db: Session) -> bool:
+    me = _me(request, db)
+    return bool(me and me.is_demo)
+
+
+@router.get("/worklist")
+def worklist(request: Request, lang: str = "en", db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """Today, as a list of things to do rather than numbers to admire."""
+    return office.worklist(db, kb, demo=_demo(request, db), lang=lang)
+
+
+@router.get("/advisories/targets")
+def advisory_targets(request: Request, crop: str, lang: str = "en",
+                     db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """What this crop may be advised for, with the count the risk engine has
+    flagged for each — not only the problems it has flagged.
+
+    An officer acts on a scout's report or a neighbouring district's telephone
+    call as often as on the engine's own reading, and the screen used to offer
+    them nothing but the reading."""
+    if crop not in kb.crops:
+        raise HTTPException(422, "unknown crop")
+    return office.advisory_targets(db, kb, crop=crop, demo=_demo(request, db), lang=lang)
+
+
+class AdvisoryIn(BaseModel):
+    target: str
+    crop: str
+    districts: list[str] = Field(default_factory=list)
+    kind: Literal["advisory", "inspection"] = "advisory"
+    level: Literal["low", "medium", "high"] = "high"
+    note: str | None = Field(default=None, max_length=400)
+    audience: Literal["all", "alerted", "nearby", "stage"] = "all"
+    """Who it reaches: everyone of this crop, only farms already alerted for the
+    problem, only farms near a confirmed case, or only farms at a susceptible stage."""
+
+
+@router.post("/advisories/preview")
+def advisory_preview(body: AdvisoryIn, request: Request,
+                     db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """Exactly what would be sent, to how many farms, in every language."""
+    me = _me(request, db)
+    if body.target not in kb.targets:
+        raise HTTPException(422, "unknown target")
+    return office.preview(db, kb, target=body.target, crop=body.crop,
+                          districts=_within_reach(request, db, body.districts),
+                          kind=body.kind, note=body.note,
+                          officer=me.name if me else "The district office",
+                          demo=bool(me and me.is_demo), audience=body.audience)
+
+
+@router.post("/advisories")
+def issue_advisory(body: AdvisoryIn, request: Request,
+                   db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """Send it. Every farm of that crop in those districts gets the alert."""
+    me = _me(request, db)
+    if me is None:
+        raise HTTPException(401, "sign in")
+    # An advisory is a message to thousands of people; a slip of the hand, or a
+    # script, should not be able to send twenty of them in a minute.
+    limit(f"advisory:{me.id}", config.MAX_ADVISORIES_PER_OFFICER_PER_HOUR, 3600)
+    try:
+        # The preview is gated the same way, so the count an officer is shown
+        # before sending is the count that is actually sent.
+        return office.issue(db, kb, target=body.target, crop=body.crop,
+                            districts=_within_reach(request, db, body.districts),
+                            kind=body.kind, level=body.level, note=body.note, officer=me,
+                            demo=me.is_demo, audience=body.audience)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.get("/advisories")
+def advisory_history(request: Request, db: Session = Depends(get_db)):
+    return office.history(db, demo=_demo(request, db))
+
+
+@router.get("/officers/pending", dependencies=[Depends(auth.require_supervisor)])
+def pending_officers(request: Request, db: Session = Depends(get_db)):
+    """Sign-ups waiting for the district office to let them in."""
+    return office.pending_officers(db, demo=_demo(request, db))
+
+
+class VerifyIn(BaseModel):
+    verified: bool = True
+    supervisor: bool | None = None
+    """The rank, which the district office grants and the sign-up form no longer
+    claims. Absent leaves a standing appointment where it is, so letting an
+    officer in is not the same act as promoting them."""
+
+
+@router.post("/officers/{user_id}/verify", dependencies=[Depends(auth.require_supervisor)])
+def verify_officer(user_id: int, body: VerifyIn, request: Request, db: Session = Depends(get_db)):
+    """A supervisor lets an officer in, and says whether that desk carries a
+    supervisor's authority — never themselves, never across the line between
+    showcase data and real farmers, and never into a district they do not work
+    themselves."""
+    try:
+        return office.set_verified(db, user_id, body.verified, supervisor=body.supervisor,
+                                   by=_me(request, db))
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409 if "own" in str(exc) else 404, str(exc)) from exc
+
+
+@router.get("/farms/{farm_id}")
+def farm_dossier(farm_id: int, request: Request, lang: str = "en",
+                 db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """One farm, everything the office knows about it.
+
+    Everything is the word: the farmer's name and number, where the field is,
+    every photograph they have sent and every verdict on it. This route wrote
+    its own check — the demo line only — and so stayed open to any verified
+    officer after the farm itself stopped being. One rule, in auth, for every
+    door into a farm."""
+    farm = db.get(Farm, farm_id)
+    me = _me(request, db)
+    if farm is None or not auth.can_open_farm(me, farm, db):
+        raise HTTPException(404, "farm not found")
+    return office.farm_dossier(db, kb, farm, lang)
+
+
+class OutcomeIn(BaseModel):
+    outcome: Literal["found", "nothing_found"]
+    note: str | None = Field(default=None, max_length=200)
+
+
+@router.post("/alerts/{alert_id}/outcome")
+def record_inspection(alert_id: int, body: OutcomeIn, request: Request, db: Session = Depends(get_db)):
+    """A farmer rings the office, or a scout walks the block: the answer belongs
+    on the alert whether or not the farmer opened the app."""
+    alert = db.get(Alert, alert_id)
+    me = _me(request, db)
+    farm = db.get(Farm, alert.farm_id) if alert else None
+    if alert is None or farm is None or (me is not None and farm.is_demo != me.is_demo):
+        raise HTTPException(404, "alert not found")
+    alert.outcome, alert.outcome_at = body.outcome, datetime.now()
+    office.record(db, actor=me, action="record_inspection", subject="alert", subject_id=alert.id,
+                  detail={"outcome": body.outcome, "note": body.note, "farm_id": farm.id})
+    db.commit()
+    return {"id": alert.id, "outcome": alert.outcome}
+
+
+@router.get("/trends")
+def trends(request: Request, db: Session = Depends(get_db)):
+    """A fortnight of daily counts, and this week against the last."""
+    return office.trends(db, demo=_demo(request, db))
+
+
+@router.get("/performance", dependencies=[Depends(auth.require_supervisor)])
+def performance(request: Request, db: Session = Depends(get_db)):
+    """What each officer cleared, how long it waited, how often they agreed."""
+    return office.performance(db, demo=_demo(request, db))
+
+
+@router.get("/report", dependencies=[Depends(auth.require_supervisor)])
+def weekly_report(request: Request, db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """The week as a file, for what the office files upward."""
+    csv_text = office.weekly_report(db, kb, demo=_demo(request, db))
+    return Response(csv_text, media_type="text/csv", headers={
+        "Content-Disposition": f'attachment; filename="annrakshak-week-{date.today().isoformat()}.csv"'})
+
+
+@router.get("/actions", dependencies=[Depends(auth.require_supervisor)])
+def office_actions(request: Request, db: Session = Depends(get_db)):
+    """Who did what: verifications, routings and advisories, newest first."""
+    return office.actions(db, demo=_demo(request, db))
+
+
+@router.get("/gaps")
+def gaps(request: Request, db: Session = Depends(get_db)):
+    """Problems officers named that the model cannot: the training backlog."""
+    return office.gaps(db, demo=_demo(request, db))
+
+
+@router.get("/indent")
+def indent(request: Request, lang: str = "en", fmt: Literal["json", "csv"] = "json",
+           db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """What to stock for what is building, with the 45-day Tricho-card lead."""
+    rows = office.indent(db, kb, demo=_demo(request, db), lang=lang)
+    if fmt == "csv":
+        return Response(office.indent_csv(rows), media_type="text/csv",
+                        headers={"Content-Disposition": 'attachment; filename="indent.csv"'})
+    return rows

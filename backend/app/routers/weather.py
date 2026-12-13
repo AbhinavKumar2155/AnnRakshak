@@ -1,0 +1,442 @@
+"""Weather for the farmer, and every way a notice reaches them.
+
+  GET  /api/farms/{id}/weather                 the weather screen (all parameters, advice, spray window, water)
+  GET  /api/farms/{id}/notices                 notification inbox;  POST .../notices/read
+  GET  /api/farms/{id}/events                  Server-Sent Events: new notices/alerts while the app is open
+  GET  /api/push/key                           VAPID public key for the browser
+  POST /api/farms/{id}/push/subscribe          register this phone;  POST /api/push/unsubscribe
+  POST /api/farms/{id}/push/test               a test notification to this farm's phones
+  POST /api/farms/{id}/sprays                  "I'm spraying now" -> is it a good time, and watch for rain after
+  GET|PUT /api/farms/{id}/contact              email address and which emails
+  POST /api/farms/{id}/email/test|summary      a test email / today's summary now
+  GET|POST /api/email/unsubscribe?token=       one-click unsubscribe (link and List-Unsubscribe-Post)
+  POST /api/officials/watch/run                one watcher sweep now (demo, ops)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime
+from urllib.parse import urlparse
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import HTMLResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+
+from app import auth, config, live, notify, runtime, services, watch
+from app.config import EMAIL_BACKEND, PUSH_HOSTS
+from app.db import get_db
+from app.engine import agromet, agroweather, satellite
+from app.kb import KB, get_kb, tr
+from app.limits import limit as rate_limit
+from app.mailer import valid_address
+from app.models import Farm, Notice, PushSubscription, SprayLog, User
+
+router = APIRouter(prefix="/api", tags=["weather"], dependencies=[Depends(auth.require())])
+
+EMAIL_PREFS = ("warnings", "all", "digest", "off")
+SSE_MAX_SECONDS = 300
+PUSH_TEST_TITLE = {"en": "AnnRakshak notifications are on", "hi": "AnnRakshak सूचनाएँ चालू हैं",
+                   "mr": "AnnRakshak सूचना सुरू आहेत"}
+PUSH_TEST_BODY = {"en": "Weather warnings for your {crop} will reach this phone.",
+                  "hi": "आपकी {crop} के लिए मौसम चेतावनी इस फ़ोन पर आएगी।",
+                  "mr": "तुमच्या {crop} साठी हवामान इशारे या फोनवर येतील."}
+
+
+def _farm(db: Session, farm_id: int) -> Farm:
+    farm = db.get(Farm, farm_id)
+    if farm is None:
+        raise HTTPException(404, "farm not found")
+    return farm
+
+def _writable_farm(db: Session, farm_id: int, request: Request) -> Farm:
+    """A farm this request may write to.
+
+    The shared demo fields are everybody's, so nobody sets their email
+    address, logs a spray on them or subscribes a phone to their warnings —
+    the next visitor would inherit all of it.
+
+    Being allowed to *read* a field is not being allowed to write to it. An
+    officer may open any farm in their district; that must not let them change
+    where a farmer's warnings are sent, and one farmer must never be able to
+    point another's alerts at their own inbox. The rule is the same one
+    farmer.py uses for sowing and harvesting."""
+    farm = _farm(db, farm_id)
+    if not auth.may_change_farm(auth.signed_in(request, db) if config.AUTH_ENFORCE else None, farm):
+        # A shared demo field says so rather than pretending not to exist: the
+        # visitor can see it perfectly well, and it is everybody's.
+        if auth.is_shared_demo(farm):
+            raise HTTPException(403, {"code": "demo_read_only"})
+        raise HTTPException(404, "farm not found")
+    return farm
+
+
+
+def _bundle(farm: Farm) -> dict:
+    try:
+        return agroweather.bundle(farm.lat, farm.lon)
+    except agroweather.AgroWeatherUnavailable as e:
+        raise HTTPException(503, "weather unavailable: no live source and no cached data") from e
+
+
+@router.get("/farms/{farm_id}/weather")
+def weather(farm_id: int, lang: str = "en", db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    farm = _farm(db, farm_id)
+    b = _bundle(farm)
+    now = agroweather.now_ist()
+    stage, das = kb.stage_of(farm, now.date())
+    v = agromet.view(b, kb.agromet, farm.crop, stage, now, lang, sprays=notify.recent_sprays(db, farm, now),
+                     needs_spray=notify.needs_spray(db, farm))
+    risks = services.risk_scores(db, kb, farm, now.date(), services.weather_for(db, farm))
+    return v | {
+        "crop": {"id": farm.crop, "name": tr(kb.crops[farm.crop]["names"], lang), "stage": stage,
+                 "stage_name": kb.stage_name(farm.crop, stage, lang), "das": das,
+                 "kc": kb.agromet["kc"].get(farm.crop, {}).get(stage)},
+        "watch_for": [{"target": s.target, "name": tr(kb.targets[s.target]["names"], lang), "level": s.level}
+                      for s in risks[:4]],
+        "location": {"lat": b["lat"], "lon": b["lon"], "district": farm.district},
+        # Rain the INSAT-3DS satellite measured at this spot in the last 24 h
+        # (MOSDAC, ISRO); None until an account is set up and images are read.
+        "sat_rain": b.get("sat_rain"),
+        "seasonal": services.kcc_seasonal(kb, farm, now.month, lang),
+        # The pH of the soil under this field: a sensor reading if there is one,
+        # else the Soil Health Card value the farmer typed, else the ISRIC
+        # SoilGrids estimate for the point. It was already read for the live walk
+        # and never shown on a screen, so a farmer could not see the pH the app
+        # was reasoning from. Merged into the soil block that already carries
+        # temperature and moisture rather than replacing it.
+        "soil": (v.get("soil") or {}) | {"ph": live.soil_ph_for(db, farm, b["lat"], b["lon"], lang)},
+    }
+
+
+@router.get("/farms/{farm_id}/satellite")
+def satellite_view(farm_id: int, db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """Crop greenness (NDVI) from clear Sentinel-2 / Landsat 8 scenes and satellite
+    soil data for this field. Numbers only — provider image URLs carry our key."""
+    farm = _farm(db, farm_id)
+    if not satellite.configured():
+        return {"available": False, "reason": "not_configured"}
+    now = agroweather.now_ist()
+    try:
+        s = watch.satellite_summary(db, kb, farm, now)
+        db.commit()  # a newly created field polygon
+        soil = satellite.soil(farm.agro_polygon_id) if farm.agro_polygon_id else None
+    except satellite.SatelliteUnavailable:
+        raise HTTPException(503, "satellite data unavailable right now") from None
+    return s | {"soil": soil, "polygon_ha": round(max(farm.area_acres * 0.4047, satellite.MIN_HA), 2),
+                "source": "AgroMonitoring — Sentinel-2 / Landsat 8"}
+
+
+# --------------------------------------------------------------------------
+# Notices
+# --------------------------------------------------------------------------
+
+@router.get("/farms/{farm_id}/notices")
+def notices(farm_id: int, lang: str = "en", limit: int = 30, db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    farm = _farm(db, farm_id)
+    now = agroweather.now_ist()
+    rows = db.scalars(select(Notice).where(Notice.farm_id == farm.id)
+                      .order_by(Notice.created_at.desc(), Notice.id.desc()).limit(min(limit, 100))).all()
+    unread = db.scalar(select(func.count(Notice.id)).where(Notice.farm_id == farm.id, Notice.read_at.is_(None),
+                                                           Notice.valid_until > now)) or 0
+    return {"unread": unread, "items": [notify.notice_view(kb, farm, n, lang, now) for n in rows]}
+
+
+class ReadIn(BaseModel):
+    ids: list[int] | None = None
+
+
+@router.post("/farms/{farm_id}/notices/read")
+def mark_read(farm_id: int, body: ReadIn, db: Session = Depends(get_db)):
+    farm = _farm(db, farm_id)
+    q = select(Notice).where(Notice.farm_id == farm.id, Notice.read_at.is_(None))
+    if body.ids:
+        q = q.where(Notice.id.in_(body.ids))
+    rows = db.scalars(q).all()
+    for n in rows:
+        n.read_at = datetime.now()
+    db.commit()
+    return {"marked": len(rows)}
+
+
+@router.get("/farms/{farm_id}/events")
+async def events(farm_id: int, request: Request, db: Session = Depends(get_db)):
+    _farm(db, farm_id)
+    db.close()  # the stream can stay open for hours; don't hold a connection
+
+    async def stream():
+        q = notify.broker.subscribe(farm_id)
+        ends = asyncio.get_running_loop().time() + SSE_MAX_SECONDS
+        # Set the moment the process starts shutting down. Waiting on it
+        # alongside the queue is what lets a restart finish now instead of
+        # holding the connection — and the process — open until `ends`.
+        stopping = asyncio.ensure_future(runtime.wait())
+        pending_get: asyncio.Future | None = None
+        try:
+            yield "retry: 5000\n\n"
+            # Bounded lifetime: EventSource reconnects by itself, and a server
+            # restart or deploy never waits on a stream that is open for hours.
+            while not await request.is_disconnected() and asyncio.get_running_loop().time() < ends:
+                # The read is kept across iterations rather than cancelled on
+                # every keep-alive: a cancelled get() that had already taken an
+                # event off the queue would drop it.
+                if pending_get is None:
+                    pending_get = asyncio.ensure_future(q.get())
+                done, _ = await asyncio.wait({pending_get, stopping}, timeout=20,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if stopping in done:
+                    break
+                if pending_get in done:
+                    ev = pending_get.result()
+                    pending_get = None
+                    yield f"event: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                else:
+                    yield ": keep-alive\n\n"  # proxies close silent connections
+        finally:
+            # Only now, with the subscription going away, is dropping an
+            # un-yielded event the right thing to do.
+            if pending_get is not None:
+                pending_get.cancel()
+            stopping.cancel()
+            notify.broker.unsubscribe(farm_id, q)
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# --------------------------------------------------------------------------
+# Web Push
+# --------------------------------------------------------------------------
+
+@router.get("/push/key")
+def push_key():
+    return {"public_key": notify.vapid_public_key()}
+
+
+class Keys(BaseModel):
+    p256dh: str = Field(min_length=20, max_length=200)
+    auth: str = Field(min_length=8, max_length=100)
+
+
+class SubscriptionIn(BaseModel):
+    endpoint: str = Field(min_length=10, max_length=2000, pattern=r"^https://")
+    keys: Keys
+
+
+def _push_host_allowed(endpoint: str) -> bool:
+    """Whether this subscription points at a browser's own push service.
+
+    The endpoint is a URL the page hands us and the watcher posts to later, in
+    the background, from inside the network this server sits in. Unchecked,
+    "subscribe me" is a request to make this service fetch an address of the
+    caller's choosing — https://10.0.0.5/, the metadata service, anything the
+    machine can reach. The browsers publish where their endpoints live, so the
+    list is short and the check is cheap."""
+    host = (urlparse(endpoint).hostname or "").lower()
+    return any(host == h or (h.startswith(".") and host.endswith(h)) for h in PUSH_HOSTS)
+
+
+@router.post("/farms/{farm_id}/push/subscribe", status_code=201)
+def subscribe(farm_id: int, body: SubscriptionIn, request: Request, db: Session = Depends(get_db)):
+    farm = _writable_farm(db, farm_id, request)
+    if not _push_host_allowed(body.endpoint):
+        raise HTTPException(422, "that is not a push service this app sends to")
+    s = db.scalar(select(PushSubscription).where(PushSubscription.endpoint == body.endpoint))
+    if s is None:
+        s = PushSubscription(endpoint=body.endpoint, farm_id=farm.id, p256dh=body.keys.p256dh, auth=body.keys.auth)
+        db.add(s)
+    else:
+        # The same phone, maybe switched farm — or someone else's phone, whose
+        # endpoint this caller somehow holds. Moving a subscription means the
+        # alerts that phone gets change, so it is only moved by someone who
+        # could already open the farm it is on.
+        _mine(db, s, auth.signed_in(request, db) if config.AUTH_ENFORCE else None)
+        s.farm_id, s.p256dh, s.auth, s.failures = farm.id, body.keys.p256dh, body.keys.auth, 0
+    db.commit()
+    return {"subscribed": True}
+
+
+class EndpointIn(BaseModel):
+    endpoint: str = Field(min_length=10, max_length=2000)
+
+
+def _mine(db: Session, sub: PushSubscription, me) -> PushSubscription:
+    """The subscription, if this person may act on the farm it belongs to."""
+    farm = db.get(Farm, sub.farm_id)
+    if config.AUTH_ENFORCE and not (farm is not None and auth.can_open_farm(me, farm, db)):
+        raise HTTPException(404, "not found")
+    return sub
+
+
+@router.post("/push/unsubscribe")
+def unsubscribe(body: EndpointIn, request: Request, db: Session = Depends(get_db)):
+    """Turn this browser's notifications off.
+
+    The endpoint is not in the URL, so the router's ownership check never sees
+    it; this route used to delete whatever row matched, for anyone who asked,
+    signed in or not. Silencing somebody's weather warnings is not a thing a
+    stranger gets to do."""
+    # Who is asking comes first. Looking the endpoint up before that would
+    # answer "is this one of ours" to anybody who sent a guess.
+    me = auth.signed_in(request, db) if config.AUTH_ENFORCE else None
+    s = db.scalar(select(PushSubscription).where(PushSubscription.endpoint == body.endpoint))
+    if s:
+        db.delete(_mine(db, s, me))
+        db.commit()
+    return {"subscribed": False}
+
+
+@router.post("/farms/{farm_id}/push/test")
+def push_test(farm_id: int, request: Request, lang: str | None = None, db: Session = Depends(get_db),
+              kb: KB = Depends(get_kb)):
+    farm = _writable_farm(db, farm_id, request)
+    rate_limit(f"push-test:{farm_id}", 10, 3600)
+    lang = lang or farm.lang
+    crop = tr(kb.crops[farm.crop]["names"], lang)
+    out = notify.push(db, farm.id, {"title": tr(PUSH_TEST_TITLE, lang), "body": tr(PUSH_TEST_BODY, lang).format(crop=crop),
+                                    "url": "/app/weather", "tag": "test", "severity": "info"})
+    db.commit()
+    return out
+
+
+# --------------------------------------------------------------------------
+# Spray log
+# --------------------------------------------------------------------------
+
+class SprayIn(BaseModel):
+    product: str | None = Field(default=None, max_length=120)
+
+
+@router.post("/farms/{farm_id}/sprays", status_code=201)
+def log_spray(farm_id: int, body: SprayIn, request: Request, lang: str = "en", db: Session = Depends(get_db),
+              kb: KB = Depends(get_kb)):
+    farm = _writable_farm(db, farm_id, request)
+    rate_limit(f"spray:{farm_id}", 20, 3600)
+    now = agroweather.now_ist()
+    row = SprayLog(farm_id=farm.id, product=(body.product or "").strip() or None, sprayed_at=now)
+    db.add(row)
+    db.commit()
+    check = None
+    try:
+        b = agroweather.bundle(farm.lat, farm.lon)
+        hours = agromet.spray_hours(b, now, kb.agromet["spray"], horizon=1)
+        if hours:
+            h = hours[0]
+            check = h | {"reasons_text": agromet.reason_text(h["reasons"], kb.agromet["words"], lang)
+                         if h["reasons"] else None}
+    except agroweather.AgroWeatherUnavailable:
+        pass
+    return {"id": row.id, "sprayed_at": now.isoformat(), "check": check}
+
+
+# --------------------------------------------------------------------------
+# Email
+# --------------------------------------------------------------------------
+
+class ContactIn(BaseModel):
+    email: str | None = Field(default=None, max_length=200)
+    email_pref: str = "warnings"
+
+
+def _contact(db: Session, farm: Farm) -> dict:
+    phones = db.scalar(select(func.count(PushSubscription.id)).where(PushSubscription.farm_id == farm.id)) or 0
+    return {"email": farm.email, "email_pref": farm.email_pref or "warnings", "phones": phones,
+            "email_delivery": "live" if EMAIL_BACKEND == "smtp" else "outbox"}
+
+
+@router.get("/farms/{farm_id}/contact")
+def get_contact(farm_id: int, db: Session = Depends(get_db)):
+    return _contact(db, _farm(db, farm_id))
+
+
+@router.put("/farms/{farm_id}/contact")
+def put_contact(farm_id: int, body: ContactIn, request: Request, db: Session = Depends(get_db)):
+    farm = _writable_farm(db, farm_id, request)
+    email = (body.email or "").strip() or None
+    if email and not valid_address(email):
+        raise HTTPException(422, "that does not look like an email address")
+    if body.email_pref not in EMAIL_PREFS:
+        raise HTTPException(422, f"email_pref must be one of {EMAIL_PREFS}")
+    if email != farm.email:
+        farm.email_token = None  # a new address gets a new unsubscribe secret
+    farm.email, farm.email_pref = email, body.email_pref
+    notify.ensure_token(farm)
+    db.commit()
+    return _contact(db, farm)
+
+
+@router.post("/farms/{farm_id}/email/test")
+def email_test(farm_id: int, request: Request, db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    farm = _writable_farm(db, farm_id, request)
+    if not farm.email:
+        raise HTTPException(409, "add an email address first")
+    rate_limit(f"email-test:{farm_id}", 5, 3600)
+    try:
+        b = agroweather.bundle(farm.lat, farm.lon)
+    except agroweather.AgroWeatherUnavailable:
+        b = None
+    status, err = notify.email_test(db, kb, farm, b, agroweather.now_ist())
+    db.commit()
+    if status == "failed":
+        raise HTTPException(502, f"email not sent ({err})")
+    return {"status": status}
+
+
+@router.post("/farms/{farm_id}/email/summary")
+def email_summary(farm_id: int, request: Request, db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    farm = _writable_farm(db, farm_id, request)
+    if not farm.email:
+        raise HTTPException(409, "add an email address first")
+    rate_limit(f"email-summary:{farm_id}", 5, 3600)
+    status = notify.email_digest(db, kb, farm, _bundle(farm), agroweather.now_ist(), manual=True)
+    db.commit()
+    if status == "failed":
+        raise HTTPException(502, "email not sent")
+    return {"status": status}
+
+
+UNSUB_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>AnnRakshak</title><body style="font-family:system-ui,sans-serif;background:#f7f3ec;color:#2b1d12;padding:32px">
+<div style="max-width:420px;margin:auto;background:#fff;border-radius:16px;padding:24px;border:1px solid #e6dfd3">
+<p style="font-size:18px;font-weight:600;color:#1f3d2b">AnnRakshak</p><p>{msg}</p></div></body>"""
+
+
+def _unsubscribe(token: str, db: Session) -> str:
+    farm = db.scalar(select(Farm).where(Farm.email_token == token)) if token and len(token) >= 16 else None
+    if farm is None:
+        return "This link has expired or was already used. You can change emails in the app under Alerts."
+    # One link, every field. The person clicking it is saying they do not want
+    # mail, not that they do not want mail about one plot.
+    farm.email_pref = "off"
+    if farm.user_id:
+        user = db.get(User, farm.user_id)
+        if user is not None:
+            user.email_pref = "off"
+    db.commit()
+    return ("You will not get AnnRakshak emails any more. / आपको अब AnnRakshak ईमेल नहीं मिलेंगे। / "
+            "तुम्हाला आता AnnRakshak ईमेल येणार नाहीत.")
+
+
+@router.get("/email/unsubscribe", response_class=HTMLResponse)
+def unsubscribe_link(token: str = "", db: Session = Depends(get_db)):
+    return UNSUB_PAGE.format(msg=_unsubscribe(token, db))
+
+
+@router.post("/email/unsubscribe", response_class=HTMLResponse)
+def unsubscribe_one_click(token: str = "", db: Session = Depends(get_db)):
+    return UNSUB_PAGE.format(msg=_unsubscribe(token, db))
+
+
+# --------------------------------------------------------------------------
+# Ops
+# --------------------------------------------------------------------------
+
+@router.post("/officials/watch/run",
+             dependencies=[Depends(auth.require("expert")), Depends(auth.require_verified),
+                           Depends(auth.require_supervisor)])
+async def watch_run():
+    return await run_in_threadpool(watch.cycle)

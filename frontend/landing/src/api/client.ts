@@ -1,0 +1,359 @@
+import type {
+  AdvisoryDraft,
+  AdvisoryIssued,
+  AdvisoryPreview,
+  AdvisoryRow,
+  AdvisoryTargetRow,
+  AlertView,
+  AuthOptions,
+  CaseBrief,
+  CaseBundle,
+  CaseListItem,
+  CaseQuery,
+  ClarifyResult,
+  Contact,
+  CropInfo,
+  DarpanAnswer,
+  DiagnoseResult,
+  EmailPref,
+  Farm,
+  FarmDossier,
+  GapRow,
+  Home,
+  Hotspots,
+  IndentRow,
+  KccPanel,
+  PesticideBaseline,
+  KrishiAnswer,
+  KrishiChip,
+  LabelVerdict,
+  Lang,
+  LiveSummary,
+  Me,
+  ModelCard,
+  NoticeItem,
+  OfficeAction,
+  OfficerLoad,
+  OfficerPerformance,
+  OtpSent,
+  OutlookRow,
+  PendingOfficer,
+  PlaceHit,
+  ProblemView,
+  Role,
+  SatelliteView,
+  SprayHour,
+  StatePlaces,
+  Summary,
+  TargetView,
+  TrapReading,
+  Trends,
+  WeatherView,
+  Worklist,
+  Workload,
+} from './types'
+
+/** Fired when a signed-in call comes back 401 (session expired or revoked). */
+export const UNAUTHORIZED = 'ar:unauthorized'
+
+export class ApiError extends Error {
+  status: number
+  /** The field the server blamed, when it named one (`email`, `phone`). Lets a
+   *  multi-step form reopen the step that owns it instead of showing the
+   *  complaint beside a field that is no longer on screen. */
+  field?: string
+  /** The server's own name for the refusal, where it gave one. `demo_read_only`
+   *  is the shared demo fields saying they are everybody's. */
+  code?: string
+  constructor(status: number, message: string, field?: string, code?: string) {
+    super(message)
+    this.status = status
+    this.field = field
+    this.code = code
+  }
+}
+
+/** How long to wait before calling a request lost.
+ *
+ *  A socket that stalls never rejects, so without this a screen waits for ever:
+ *  the skeleton stays, no error is raised, and nothing offers to try again. At
+ *  the edge of a field with one bar that is the ordinary case, not the rare
+ *  one. An upload carries a photograph over the same link, so it is given
+ *  considerably longer than a read before it is given up on. */
+const READ_TIMEOUT_MS = 15000
+const UPLOAD_TIMEOUT_MS = 60000
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  let res: Response
+  // Honour a caller's own signal as well as the timeout, where one is given.
+  const timeout = init?.body instanceof FormData ? UPLOAD_TIMEOUT_MS : READ_TIMEOUT_MS
+  const clock = new AbortController()
+  const bell = setTimeout(() => clock.abort(), timeout)
+  const theirs = init?.signal
+  const relay = () => clock.abort()
+  theirs?.addEventListener('abort', relay)
+  try {
+    res = await fetch(path, { ...init, signal: clock.signal })
+  } catch {
+    // A timeout and a dead network are the same thing to the person holding
+    // the phone: the app could not reach the server. One message, one retry.
+    throw new ApiError(0, 'offline')
+  } finally {
+    clearTimeout(bell)
+    theirs?.removeEventListener('abort', relay)
+  }
+  if (!res.ok) {
+    let detail = res.statusText
+    let field: string | undefined
+    let code: string | undefined
+    try {
+      const body = await res.json()
+      const d = body.detail
+      // A detail is usually the sentence to show. Some are an object carrying
+      // that sentence plus the field at fault; read the sentence out of it
+      // rather than printing the JSON at the person.
+      if (typeof d === 'string') detail = d
+      else if (d && typeof d === 'object' && typeof d.code === 'string' && !d.message) {
+        code = d.code
+        detail = d.code
+      } else if (d && typeof d === 'object' && typeof d.message === 'string') {
+        detail = d.message
+        if (typeof d.field === 'string') field = d.field
+        if (typeof d.code === 'string') code = d.code
+      } else if (d !== undefined) detail = JSON.stringify(d)
+    } catch {
+      /* non-JSON error body */
+    }
+    if (res.status === 401 && !path.startsWith('/api/auth/')) window.dispatchEvent(new Event(UNAUTHORIZED))
+    throw new ApiError(res.status, detail, field, code)
+  }
+  // 204 has no body to parse; a delete answers with one.
+  if (res.status === 204) return undefined as T
+  return res.json() as Promise<T>
+}
+
+const json = (body: unknown): RequestInit => ({
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+/** A multipart body for the endpoints that take the farmer's evidence.
+ *  Empty fields are left out rather than sent as "undefined". */
+function form(fields: Record<string, string | undefined>, photo?: Blob | null): FormData {
+  const fd = new FormData()
+  for (const [k, v] of Object.entries(fields)) if (v) fd.append(k, v)
+  if (photo) fd.append('image', photo, 'report.jpg')
+  return fd
+}
+
+export const api = {
+  saveProfile: (body: Record<string, unknown>) =>
+    req<Me>('/api/auth/me/profile', { ...json(body), method: 'PATCH' }),
+  me: () => req<Me>('/api/auth/me'),
+  /** Send a code to an email the signed-in person wants on their account:
+   *  the one given at an SMS sign-up (no `email`), or a new one. */
+  addEmail: (email: string | null, lang: Lang) =>
+    req<OtpSent>('/api/auth/me/email', json({ email, lang })),
+  verifyEmail: (challenge_id: string, code: string, lang: Lang) =>
+    req<Me>('/api/auth/me/email/verify', json({ challenge_id, code, lang })),
+  places: () => req<{ states: StatePlaces[] }>('/api/geo/places'),
+  whereAmI: (lat: number, lon: number) =>
+    req<{ state: string | null; district: string | null; village: string | null }>(
+      `/api/geo/reverse?lat=${lat}&lon=${lon}`),
+  findPlace: (q: string) => req<{ results: PlaceHit[] }>(`/api/geo/search?q=${encodeURIComponent(q)}`),
+
+  authOptions: (lang: Lang) => req<AuthOptions>(`/api/auth/options?lang=${lang}`),
+  checkIdentifiers: (body: { email?: string; phone?: string; lang: Lang }) =>
+    req<{ free: boolean; field: string | null; message: string | null }>('/api/auth/check', json(body)),
+  requestOtp: (body: { role: Role; purpose: 'signup' | 'login'; email?: string; phone?: string;
+    identifier?: string; lang: Lang; turnstile_token?: string | null }) =>
+    req<OtpSent>('/api/auth/otp', json(body)),
+  login: (challengeId: string, code: string, role: Role, lang: Lang) =>
+    req<Me>('/api/auth/login', json({ challenge_id: challengeId, code, role, lang })),
+  signupFarmer: (body: Record<string, unknown>) => req<Me>('/api/auth/signup/farmer', json(body)),
+  signupExpert: (body: Record<string, unknown>) => req<Me>('/api/auth/signup/expert', json(body)),
+  demoLogin: (role: Role) => req<Me>('/api/auth/demo', json({ role })),
+  logout: () => req<{ signed_out: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  /** Everything this account holds, as a PDF in the farmer's own language.
+   *  A browser download, not a fetch: the server renders it, names it and the
+   *  phone saves it. */
+  myDataUrl: '/api/auth/me/data',
+  eraseAccount: (confirm: string) =>
+    req<{ erased: boolean; farms: number; problems: number; photographs: number }>(
+      '/api/auth/me/erase', json({ confirm })),
+
+  krishiHello: (lang: Lang, screen: string) =>
+    req<{ text: string; suggestions: KrishiChip[] }>(`/api/krishi/hello?lang=${lang}&screen=${screen}`),
+  krishiAsk: (body: { text?: string; topic?: string; lang: Lang; screen: string; farm_id?: number | null;
+    prev_text?: string | null; prev_topic?: string | null }) =>
+    req<KrishiAnswer>('/api/krishi/ask', json(body)),
+
+  health: () => req<{ status: string; model: { is_stub: boolean }; voice: { configured: boolean } }>('/health'),
+
+  crops: (lang: Lang) => req<CropInfo[]>(`/api/kb/crops?lang=${lang}`),
+  targets: (lang: Lang, crop?: string) =>
+    req<TargetView[]>(`/api/kb/targets?lang=${lang}${crop ? `&crop=${crop}` : ''}`),
+
+  samples: (crop: string) => req<{ url: string; true_class: string; expected: 'advise' | 'clarify' | 'escalate' | 'retake' | null }[]>(`/api/samples?crop=${crop}`),
+  farms: (lang: Lang) => req<Farm[]>(`/api/farms?lang=${lang}`),
+  createFarm: (body: Record<string, unknown>) => req<Farm>('/api/farms', json(body)),
+  harvest: (farmId: number, body: { harvested_on?: string; note?: string }) =>
+    req<Farm>(`/api/farms/${farmId}/harvest`, json(body)),
+  sow: (farmId: number, body: { crop: string; sowing_date: string; date_basis?: 'sown' | 'transplanted'; variety?: string }) =>
+    req<Farm>(`/api/farms/${farmId}/sow`, json(body)),
+  stillStanding: (farmId: number) => req<Farm>(`/api/farms/${farmId}/standing`, { method: 'POST' }),
+  deleteFarm: (farmId: number) => req<void>(`/api/farms/${farmId}`, { method: 'DELETE' }),
+  setFarmLang: (farmId: number, lang: Lang) =>
+    req<Farm>(`/api/farms/${farmId}`, { ...json({ lang }), method: 'PATCH' }),
+  setFarmLocation: (farmId: number, lat: number, lon: number, confirmFar = false) =>
+    req<Farm>(`/api/farms/${farmId}`, { ...json({ lat, lon, confirm_far: confirmFar }), method: 'PATCH' }),
+  home: (farmId: number, lang: Lang) => req<Home>(`/api/farms/${farmId}/home?lang=${lang}`),
+
+  // `clientRef` names this one photograph. A photo sent from the offline queue
+  // may reach the server and lose its answer on the way back; sent again with
+  // the same reference, the server hands back that answer instead of opening a
+  // second case for the same plant.
+  diagnose: (farmId: number, image: Blob, lang: Lang, scenario?: string, clientRef?: string) => {
+    const fd = new FormData()
+    fd.append('image', image, 'photo.jpg')
+    fd.append('lang', lang)
+    if (scenario) fd.append('demo_scenario', scenario)
+    if (clientRef) fd.append('client_ref', clientRef)
+    return req<DiagnoseResult>(`/api/farms/${farmId}/diagnose`, { method: 'POST', body: fd })
+  },
+  clarify: (problemId: number, cueId: string, answer: 'yes' | 'no' | 'unknown', lang: Lang) =>
+    req<ClarifyResult>(`/api/problems/${problemId}/clarify`, json({ cue_id: cueId, answer, lang })),
+  escalate: (problemId: number, lang: Lang) =>
+    req<{ case: CaseListItem; message: string }>(`/api/problems/${problemId}/escalate?lang=${lang}`, {
+      method: 'POST',
+    }),
+  problem: (problemId: number, lang: Lang) => req<ProblemView>(`/api/problems/${problemId}?lang=${lang}`),
+  problemResult: (problemId: number, lang: Lang) =>
+    req<DiagnoseResult>(`/api/problems/${problemId}/result?lang=${lang}`),
+  liveSummary: (farmId: number, scanId: number, lang: Lang) =>
+    req<LiveSummary>(`/api/farms/${farmId}/live/${scanId}?lang=${lang}`),
+  // Multipart, because "it got worse" carries the farmer's photograph and
+  // their own words to the officer. Without them the case arrived empty.
+  followup: (id: number, response: 'improved' | 'no_change' | 'got_worse', lang: Lang,
+             evidence?: { photo?: Blob | null; note?: string }) =>
+    req<{ case?: CaseListItem; message?: string }>(`/api/followups/${id}`,
+      { method: 'POST', body: form({ response, lang, note: evidence?.note }, evidence?.photo) }),
+
+  alerts: (farmId: number, lang: Lang) => req<AlertView[]>(`/api/farms/${farmId}/alerts?lang=${lang}`),
+  alertOutcome: (id: number, outcome: 'nothing_found' | 'found' | 'snoozed', lang: Lang,
+                 evidence?: { photo?: Blob | null; note?: string }) =>
+    req<{ case?: CaseListItem; message?: string; problem_id?: number }>(
+      `/api/alerts/${id}/outcome`,
+      { method: 'POST', body: form({ outcome, lang, note: evidence?.note }, evidence?.photo) },
+    ),
+  runRisk: (farmId: number) => req<{ issued: number[] }>(`/api/farms/${farmId}/risk/run`, { method: 'POST' }),
+
+  traps: (farmId: number) => req<TrapReading[]>(`/api/farms/${farmId}/traps`),
+  addTrap: (farmId: number, body: Record<string, unknown>) =>
+    req<{ issued: number[]; fired: { target: string; trigger: string; level: string }[] }>(
+      `/api/farms/${farmId}/traps`,
+      json(body),
+    ),
+
+  /** `target`: the problem the farmer picked, or 'none' for the crop alone;
+   *  left out, the server uses the field's latest diagnosis. */
+  labelCheck: (farmId: number, product: string, lang: Lang, target?: string) =>
+    req<LabelVerdict>('/api/labelcheck', json({ farm_id: farmId, product, lang, target })),
+  labelNote: (farmId: number, product: string, lang: Lang, target?: string) =>
+    req<{ suggestion: string | null }>('/api/labelcheck/note', json({ farm_id: farmId, product, lang, target })),
+
+  cases: (query: CaseQuery = {}) => {
+    const p = new URLSearchParams()
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && v !== null && v !== '' && v !== false) p.set(k, String(v))
+    }
+    return req<CaseListItem[]>(`/api/cases?${p.toString()}`)
+  },
+  bulkAssign: (caseIds: number[], toUserId: number | null) =>
+    req<{ moved: number; skipped: number }>('/api/cases/bulk/assign', json({ case_ids: caseIds, to_user_id: toUserId })),
+  farmDossier: (id: number) => req<FarmDossier>(`/api/officials/farms/${id}`),
+  caseBundle: (id: number) => req<CaseBundle>(`/api/cases/${id}`),
+  officers: (district?: string) =>
+    req<OfficerLoad[]>(`/api/cases/officers/list${district ? `?district=${encodeURIComponent(district)}` : ''}`),
+  reassignCase: (id: number, toUserId: number | null) =>
+    req<CaseBrief>(`/api/cases/${id}/reassign`, json({ to_user_id: toUserId })),
+  workload: () => req<Workload>('/api/officials/workload'),
+  worklist: () => req<Worklist>('/api/officials/worklist'),
+  darpanHello: () => req<{ greeting: string; suggestions: { label: string; text: string }[] }>('/api/darpan/hello'),
+  darpanAsk: (text: string) => req<DarpanAnswer>('/api/darpan/ask', json({ text })),
+  officeActions: () => req<OfficeAction[]>('/api/officials/actions'),
+  trends: () => req<Trends>('/api/officials/trends'),
+  performance: () => req<OfficerPerformance[]>('/api/officials/performance'),
+  newCasesSince: (caseId: number) => req<{ new_cases: number }>(`/api/cases/since/${caseId}`),
+  snoozeCase: (id: number, hours = 24) => req<CaseBrief>(`/api/cases/${id}/snooze`, json({ hours })),
+  wakeCase: (id: number) => req<CaseBrief>(`/api/cases/${id}/wake`, { method: 'POST' }),
+  recordInspection: (alertId: number, outcome: 'found' | 'nothing_found') =>
+    req<{ id: number; outcome: string }>(`/api/officials/alerts/${alertId}/outcome`, json({ outcome })),
+  advisoryTargets: (crop: string, lang: Lang = 'en') =>
+    req<AdvisoryTargetRow[]>(`/api/officials/advisories/targets?crop=${crop}&lang=${lang}`),
+  advisoryPreview: (d: AdvisoryDraft) => req<AdvisoryPreview>('/api/officials/advisories/preview', json(d)),
+  issueAdvisory: (d: AdvisoryDraft) => req<AdvisoryIssued>('/api/officials/advisories', json(d)),
+  advisoryHistory: () => req<AdvisoryRow[]>('/api/officials/advisories'),
+  pendingOfficers: () => req<PendingOfficer[]>('/api/officials/officers/pending'),
+  verifyOfficer: (userId: number, verified: boolean) =>
+    req<{ user_id: number; verified: boolean }>(`/api/officials/officers/${userId}/verify`, json({ verified })),
+  gaps: () => req<GapRow[]>('/api/officials/gaps'),
+  indent: () => req<IndentRow[]>('/api/officials/indent'),
+  routeCases: () => req<{ considered: number; assigned: number }>('/api/officials/cases/route', { method: 'POST' }),
+  resolveCase: (id: number, body: Record<string, unknown>) =>
+    req<{ verdict: string; final_label: string; model_label: string | null; spread_alerts: number }>(
+      `/api/cases/${id}/resolve`,
+      json(body),
+    ),
+
+  summary: () => req<Summary>('/api/officials/summary'),
+  hotspots: () => req<Hotspots>('/api/officials/hotspots'),
+  modelCard: () => req<ModelCard>('/api/officials/model'),
+  outlook: () => req<OutlookRow[]>('/api/officials/outlook'),
+  pesticideBaseline: () => req<PesticideBaseline>('/api/officials/pesticides'),
+  kcc: () => req<KccPanel>('/api/officials/kcc'),
+  addSensor: (farmId: number, readings: Record<string, unknown>[]) =>
+    req<{ stored: number }>(`/api/farms/${farmId}/sensor`, json(readings)),
+  runAll: () =>
+    req<{ farms: number; alerts_issued: number; weather_sources: Record<string, number> }>(
+      '/api/officials/risk/run-all',
+      { method: 'POST' },
+    ),
+
+  weather: (farmId: number, lang: Lang) => req<WeatherView>(`/api/farms/${farmId}/weather?lang=${lang}`),
+  satellite: (farmId: number) => req<SatelliteView>(`/api/farms/${farmId}/satellite`),
+  notices: (farmId: number, lang: Lang) =>
+    req<{ unread: number; items: NoticeItem[] }>(`/api/farms/${farmId}/notices?lang=${lang}`),
+  markRead: (farmId: number, ids?: number[]) =>
+    req<{ marked: number }>(`/api/farms/${farmId}/notices/read`, json({ ids: ids ?? null })),
+  logSpray: (farmId: number, product: string | null, lang: Lang) =>
+    req<{ id: number; sprayed_at: string; check: SprayHour | null }>(
+      `/api/farms/${farmId}/sprays?lang=${lang}`,
+      json({ product }),
+    ),
+  pushKey: () => req<{ public_key: string }>('/api/push/key'),
+  pushSubscribe: (farmId: number, sub: PushSubscriptionJSON) =>
+    req<{ subscribed: boolean }>(`/api/farms/${farmId}/push/subscribe`, json(sub)),
+  pushUnsubscribe: (endpoint: string) => req<{ subscribed: boolean }>('/api/push/unsubscribe', json({ endpoint })),
+  pushTest: (farmId: number, lang: Lang) =>
+    req<{ sent: number; removed: number; failed: number }>(`/api/farms/${farmId}/push/test?lang=${lang}`, { method: 'POST' }),
+  contact: (farmId: number) => req<Contact>(`/api/farms/${farmId}/contact`),
+  saveContact: (farmId: number, email: string | null, email_pref: EmailPref) =>
+    req<Contact>(`/api/farms/${farmId}/contact`, { ...json({ email, email_pref }), method: 'PUT' }),
+  emailTest: (farmId: number) => req<{ status: string }>(`/api/farms/${farmId}/email/test`, { method: 'POST' }),
+  emailSummary: (farmId: number) => req<{ status: string }>(`/api/farms/${farmId}/email/summary`, { method: 'POST' }),
+
+  tts: async (text: string, lang: Lang): Promise<Blob> => {
+    const res = await fetch('/api/voice/tts', json({ text, lang }))
+    if (!res.ok) throw new ApiError(res.status, 'tts failed')
+    return res.blob()
+  },
+  stt: (audio: Blob, lang: Lang) => {
+    const fd = new FormData()
+    fd.append('audio', audio, 'speech.webm')
+    fd.append('lang', lang)
+    return req<{ transcript: string }>('/api/voice/stt', { method: 'POST', body: fd })
+  },
+}

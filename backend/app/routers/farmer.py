@@ -1,0 +1,786 @@
+"""Endpoints the farmer app calls. All text comes back in `lang`."""
+
+from __future__ import annotations
+
+import logging
+import re
+from datetime import date
+from typing import Literal
+
+from fastapi.concurrency import run_in_threadpool
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app import auth, cache, config, geo, llm, services, voice
+from app.db import get_db
+from app.limits import limit
+from app.engine import labelcheck, vision
+from app.kb import KB, get_kb, tr
+from app.models import Alert, Farm, FollowUp, Problem, SensorReading, TrapReading
+
+# Every /farms/{farm_id}, /problems/{id}, /alerts/{id} and /followups/{id} URL is
+# checked against the signed-in farmer (app.auth.guard); experts may open any farm.
+log = logging.getLogger("annrakshak.farmer")
+router = APIRouter(prefix="/api", tags=["farmer"], dependencies=[Depends(auth.require())])
+Lang = Literal["en", "hi", "mr", "bn", "ta", "te", "kn", "ml", "gu", "pa"]  # Odia off for now: app/i18n.py
+MAX_UPLOAD_BYTES = 12 * 1024 * 1024
+CHUNK_BYTES = 256 * 1024
+
+
+def _farm(db: Session, farm_id: int) -> Farm:
+    farm = db.get(Farm, farm_id)
+    if farm is None:
+        raise HTTPException(404, "farm not found")
+    return farm
+
+
+def _own_farm(db: Session, farm_id: int, request: Request, *, destructive: bool = False) -> Farm:
+    """A farm the signed-in farmer may change. An officer may read a field
+    (auth.can_open_farm) but may not sow or harvest on somebody's land.
+
+    `destructive` asks for the stricter half of the rule: the shared demo
+    fields may be worked, but only a field of one's own may be deleted."""
+    farm = _farm(db, farm_id)
+    me = auth.signed_in(request, db) if config.AUTH_ENFORCE else None
+    if not auth.may_change_farm(me, farm, destructive=destructive):
+        # A shared demo field says so, rather than pretending not to exist: the
+        # visitor can see it perfectly well, and the honest answer is that it
+        # is everybody's, so the app offers them one of their own instead.
+        if auth.is_shared_demo(farm):
+            raise HTTPException(403, {"code": "demo_read_only"})
+        raise HTTPException(404, "farm not found")
+    return farm
+
+
+def _writable_farm(db: Session, farm_id: int, request: Request) -> Farm:
+    """A farm this request may add to. Same rule as changing one."""
+    return _own_farm(db, farm_id, request)
+
+
+def _may_write(db: Session, farm: Farm | None, request: Request) -> None:
+    """The ownership half of _own_farm, for a write reached through a row id.
+
+    auth.guard() already runs on these routes, but it asks can_open_farm — who
+    may *read* this field. Reading is not writing: an officer may open any farm
+    in their district, and the shared demo fields may be opened by anyone at
+    all. Answering a warning or a follow-up is the farmer's own act, and it
+    changes what the next person sees."""
+    if farm is None:
+        return
+    me = auth.signed_in(request, db) if config.AUTH_ENFORCE else None
+    if not auth.may_change_farm(me, farm):
+        if auth.is_shared_demo(farm):
+            raise HTTPException(403, {"code": "demo_read_only"})
+        raise HTTPException(404, "not found")
+
+
+def _problem(db: Session, problem_id: int) -> Problem:
+    p = db.get(Problem, problem_id)
+    if p is None:
+        raise HTTPException(404, "problem not found")
+    return p
+
+
+@router.get("/kb/crops")
+def crops(lang: Lang = "en", kb: KB = Depends(get_kb)):
+    return [
+        {"id": cid, "name": tr(c["names"], lang), "photo_diagnosis": c["photo_diagnosis"],
+         # > 0 means the crop is transplanted, so the form asks which date it is being given
+         "nursery_days": c.get("nursery_days", 0),
+         "stages": [{"key": s["key"], "name": tr(s["names"], lang), "das": s["das"]} for s in c["stages"]]}
+        for cid, c in kb.crops.items()
+    ]
+
+
+@router.get("/kb/targets")
+def targets(lang: Lang = "en", crop: str | None = None, kb: KB = Depends(get_kb)):
+    return [kb.target_view(t, lang) for t, v in kb.targets.items() if crop is None or v["crop"] == crop]
+
+
+_TARGET_ID = re.compile(r"^[a-z][a-z0-9_]{1,60}$")
+_CLIENT_REF = re.compile(r"^[A-Za-z0-9-]{8,64}$")   # a UUID, or the outbox's fallback id
+
+
+@router.get("/kb/photo/{target}")
+def target_photo(target: str, kb: KB = Depends(get_kb)):
+    """One real photograph of a problem, for the small picture beside a field
+    check — so a farmer told to look for white stem borer sees what it looks
+    like, not only its name. The ICAR field photographs the model was taught
+    on; a problem without one is a 404, and the screen shows an icon instead.
+
+    The photo is the one kb/reference_photos.json names, chosen only from sets
+    whose licence lets the app show it (data/reference_photos.py); the ICAR set
+    alone left 34 of 48 problems without one. The name is checked against the
+    knowledge base before anything touches the disk, and the file must lie
+    inside data/processed, so nothing else can ever be read."""
+    if not _TARGET_ID.match(target) or target not in kb.targets or target not in kb.reference_photos:
+        raise HTTPException(404, "no photo")
+    from app.config import BACKEND_DIR  # noqa: PLC0415
+
+    root = (BACKEND_DIR.parent / "data" / "processed").resolve()
+    path = (root / kb.reference_photos[target]["path"]).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise HTTPException(404, "no photo")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+#: Where each mount's files actually live, so a sample can be checked before
+#: it is offered (app.main mounts these same directories).
+_SAMPLE_ROOTS = {
+    "/samples/": "icar_640",
+    "/samples-extra/": "extra_640",
+    "/samples-more/": "more_640",
+}
+
+
+def _sample_file(url: str):
+    """The file on disk behind a sample URL."""
+    from app.config import BACKEND_DIR  # noqa: PLC0415
+
+    for mount, folder in _SAMPLE_ROOTS.items():
+        if url.startswith(mount):
+            return BACKEND_DIR.parent / "data" / "processed" / folder / url[len(mount):]
+    return BACKEND_DIR / "nonexistent"
+
+
+@router.get("/samples")
+def samples(request: Request, crop: str | None = None, per_class: int = 1,
+            db: Session = Depends(get_db)):
+    """Held-out TEST images (never seen in training) for showing the app without
+    a sick plant at hand. Empty when the dataset or split is not on this machine.
+
+    Demo accounts only. A farmer who signed up for their own field is looking at
+    their own crop, and a strip of somebody else's photos in the middle of that
+    is not something they should have to tell apart from their own."""
+    user = auth.current_user(request, db)
+    if not (user and user.is_demo):
+        return []
+    split = vision.ARTIFACTS / "split.json"
+    if not split.exists():
+        return []
+    import json as _json  # noqa: PLC0415
+
+    sp = _json.loads(split.read_text())
+    test = sp.get("test", []) + sp.get("extra_test", [])
+    # What the live pipeline does with each photo (ml/sample_outcomes.py), so a
+    # presenter can pick the one that asks a question or goes to an expert.
+    oc_file = vision.ARTIFACTS / "sample_outcomes.json"
+    outcomes = _json.loads(oc_file.read_text())["samples"] if oc_file.exists() else {}
+    seen: dict[str, int] = {}
+    featured: list[dict] = []
+    out = []
+    n_escalate = 0
+    for path in test:
+        cls = path.split("/")[-2]
+        if crop and not cls.startswith(crop + "_"):
+            continue
+        key = "/".join(path.split("/")[-2:])
+        # Each processed set has its own mount (app.main); ICAR photos sit one
+        # directory shallower, the others under their source folder.
+        mount = next((m for d, m in (("/extra_640/", "/samples-extra/"), ("/more_640/", "/samples-more/"))
+                      if d in path), None)
+        url = mount + "/".join(path.split("/")[-3:]) if mount else "/samples/" + key
+        # The split is the model's record of what it was scored on; it is not a
+        # promise that every one of those files is on this machine. Offering a
+        # photograph we cannot serve puts broken frames on the one screen a
+        # visitor is shown to learn what the app does.
+        if not _sample_file(url).exists():
+            continue
+        item = {"url": url, "true_class": cls, "source": path.split("/")[-3] if mount else "icar",
+                "expected": outcomes.get(key, {}).get("outcome")}
+        if item["expected"] == "clarify" or (item["expected"] == "escalate" and n_escalate < 2):
+            n_escalate += item["expected"] == "escalate"
+            featured.append(item)
+        elif seen.get(cls, 0) < per_class:
+            seen[cls] = seen.get(cls, 0) + 1
+            out.append(item)
+    featured.sort(key=lambda s: s["expected"] != "clarify")
+    return featured + out
+
+class FarmIn(BaseModel):
+    farmer_name: str = Field(min_length=1, max_length=120)
+    phone: str | None = None
+    lang: Lang = "en"
+    crop: str
+    variety: str | None = None
+    sowing_date: date
+    date_basis: Literal["sown", "transplanted"] = "sown"
+    """What sowing_date means. Rice is transplanted about three weeks after the
+    nursery is sown, so a rice farm must say which date this is; for every other
+    crop here there is only one date and it is the sowing."""
+    district: str
+    village: str | None = None
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+    area_acres: float = Field(gt=0, le=1000)
+    soil: str | None = None
+    soil_ph: float | None = Field(default=None, ge=3, le=11)  # from the Soil Health Card, if the farmer has one
+    soil_ph_on: date | None = None
+    irrigation: Literal["rainfed", "canal", "borewell", "open_well", "farm_pond", "drip", "sprinkler"] | None = None
+
+
+@router.get("/farms")
+def list_farms(request: Request, lang: Lang = "en", db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """The signed-in farmer's farms (a demo farmer: the demo farms; an expert: all)."""
+    ids = auth.farm_ids_for(db, auth.signed_in(request, db))
+    q = select(Farm).order_by(Farm.id)
+    if ids is not None:
+        q = q.where(Farm.id.in_(ids))
+    farms = list(db.scalars(q).all())
+    # Any field that has run past its crop's season goes quiet here, on the
+    # way out. It is the farmer's own list, so this is the read that is
+    # guaranteed to happen, and it means the settling needs no scheduler.
+    services.settle_seasons(db, kb, farms)
+    # What is standing against each field, so the picker can answer its own
+    # question rather than listing names. One query for the whole list.
+    flags = services.farm_flags(db, kb, [f.id for f in farms], lang)
+    return [services.farm_view(kb, f, lang) | {"alert": flags.get(f.id)} for f in farms]
+
+
+@router.post("/farms", status_code=201)
+def create_farm(body: FarmIn, request: Request, db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """Another field for the signed-in farmer (the first comes with sign-up)."""
+    user = auth.signed_in(request, db)
+    if user is not None and user.role != "farmer":
+        raise HTTPException(403, "only farmers add farms")
+    if body.crop not in kb.crops:
+        raise HTTPException(422, f"unsupported crop {body.crop}")
+    farm = Farm(**body.model_dump(), user_id=user.id if user else None)
+    if user is not None:  # the account's contact details reach this field's alerts too
+        farm.phone = farm.phone or user.phone
+        farm.email = user.email
+        # Everything an officer sees is split on this flag — the queue, the
+        # hotspots, the summary, the indent. A field added from the shared
+        # demo account took the column's default and landed on the real side,
+        # which put a made-up farm into a district office's actual workload.
+        farm.is_demo = user.is_demo
+    db.add(farm)
+    db.commit()
+    return services.farm_view(kb, farm, body.lang)
+
+
+class FarmPrefs(BaseModel):
+    lang: Lang | None = None
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lon: float | None = Field(default=None, ge=-180, le=180)
+    confirm_far: bool = False
+    """The farmer has seen that this spot is far from their district and says it
+    is right; the district is then updated to match the spot."""
+
+
+FAR_KM = 100
+"""A phone fix further than this from the farm's district is more likely the
+phone being somewhere else (a town, a relative's house, a demo laptop) than the
+field — so it is not saved without the farmer confirming it."""
+
+
+@router.patch("/farms/{farm_id}")
+def update_farm(farm_id: int, body: FarmPrefs, request: Request, db: Session = Depends(get_db),
+                kb: KB = Depends(get_kb)):
+    """The farmer's preferred language (the app, the voice, notifications and
+    emails all follow it), and the field's own spot once they allow location —
+    everything from the weather to the outbreak radius is read there.
+
+    Changing either of those is working somebody's field, so it takes the same
+    rule as sowing and harvesting: an officer may read a farm, and still may
+    not move it to another district or switch the language its owner is
+    written to in."""
+    farm = _own_farm(db, farm_id, request)
+    if body.lang:
+        farm.lang = body.lang
+    if body.lat is not None and body.lon is not None:
+        _set_spot(farm, body.lat, body.lon, body.confirm_far)
+    db.commit()
+    return services.farm_view(kb, farm, body.lang or farm.lang)
+
+
+def _set_spot(farm: Farm, lat: float, lon: float, confirmed: bool) -> None:
+    # Demo farms are shared showcase data: whoever opens one is not standing in
+    # that field, so a phone's location never moves them.
+    if farm.is_demo:
+        raise HTTPException(409, {"code": "demo_farm"})
+    home = geo.locate(farm.state, farm.district)
+    km = services.haversine_km(lat, lon, home["lat"], home["lon"]) if home else 0.0
+    if km > FAR_KM:
+        if not confirmed:
+            raise HTTPException(409, {"code": "far_from_district", "km": round(km), "district": farm.district})
+        # Confirmed: the field really is here, so the district follows the spot
+        # (rain normals, officers and nearby cases are all read by district).
+        where = geo.reverse(lat, lon)
+        if where and where.get("district"):
+            farm.state, farm.district = where["state"] or farm.state, where["district"]
+            farm.village, farm.taluka = where.get("village"), None
+    farm.lat, farm.lon, farm.location_source = lat, lon, "gps"
+    farm.agro_polygon_id = None  # the satellite field polygon is redrawn around the new spot
+
+
+@router.get("/farms/{farm_id}")
+def get_farm(farm_id: int, lang: Lang = "en", db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    return services.farm_view(kb, _farm(db, farm_id), lang)
+
+
+@router.get("/farms/{farm_id}/home")
+def home(farm_id: int, lang: Lang = "en", db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    farm = _farm(db, farm_id)
+    window = services.weather_for(db, farm)
+    # This season only. Everything below is what the crop in the ground needs
+    # today; last season's warnings and questions are history, not business.
+    alerts = db.scalars(
+        select(Alert).where(Alert.farm_id == farm.id, Alert.season_no == farm.season_no)
+        .order_by(Alert.issued_on.desc(), Alert.id.desc())
+    ).all()
+    problems = db.scalars(
+        select(Problem).where(Problem.farm_id == farm.id, Problem.season_no == farm.season_no)
+        .order_by(Problem.id.desc())
+    ).all()[:8]
+    due = db.scalars(
+        select(FollowUp).join(Problem, FollowUp.problem_id == Problem.id)
+        .where(Problem.farm_id == farm.id, Problem.season_no == farm.season_no,
+               FollowUp.response.is_(None), FollowUp.due_on <= date.today())
+    ).all()
+    # Each follow-up card names the problem it asks about; the problem may be
+    # older than the eight listed below, so it is looked up on its own.
+    asked = {v["id"]: v["name"] for v in services.problem_views(
+        db, kb, [db.get(Problem, pid) for pid in {f.problem_id for f in due}], lang)}
+    return {
+        "farm": services.farm_view(kb, farm, lang),
+        "weather": services.weather_summary(window),
+        "rain_context": services.rain_context(kb, farm, lang),
+        "alerts": [services.alert_view(kb, a, lang) for a in alerts if a.outcome in (None, "snoozed")],
+        "problems": services.problem_views(db, kb, list(problems), lang),
+        "followups_due": [
+            {"id": f.id, "problem_id": f.problem_id, "due_on": f.due_on.isoformat(), "name": asked.get(f.problem_id)}
+            for f in sorted(due, key=lambda f: f.due_on)
+        ],
+        "model": vision.model_status(),
+    }
+
+
+@router.post("/farms/{farm_id}/diagnose")
+async def diagnose(
+    farm_id: int,
+    request: Request,
+    image: UploadFile = File(...),
+    lang: Lang = Form("en"),
+    demo_scenario: str | None = Form(None),
+    client_ref: str | None = Form(None),
+    db: Session = Depends(get_db),
+    kb: KB = Depends(get_kb),
+):
+    farm = _writable_farm(db, farm_id, request)
+    if client_ref is not None and not _CLIENT_REF.match(client_ref):
+        raise HTTPException(422, "client_ref: 8–64 letters, digits or dashes")
+    # A photo kept on the phone for lack of signal carries its own name. If the
+    # first send arrived and only the answer was lost, the phone sends it again:
+    # that is the same photo, and it gets the same answer — not a second
+    # problem, a second diagnosis, and a second case on an officer's desk.
+    if client_ref:
+        seen = db.scalars(select(Problem).where(Problem.farm_id == farm.id, Problem.client_ref == client_ref)
+                          .order_by(Problem.id).limit(1)).first()
+        if seen is not None:
+            try:
+                return services.result_view(db, kb, seen, lang)
+            except ValueError:
+                pass  # opened but never photographed: diagnose this one properly
+    limit(f"diagnose:{farm_id}", 30, 60)
+    data = await _read_capped(image)
+    if not data:
+        raise HTTPException(422, "empty image")
+    try:
+        return services.diagnose(db, kb, farm, data, lang, demo_scenario, client_ref=client_ref)
+    except vision.UnreadableImage as exc:
+        raise HTTPException(422, "could not read the image — try another photo") from exc
+
+
+class ClarifyIn(BaseModel):
+    cue_id: str
+    answer: Literal["yes", "no", "unknown"]
+    lang: Lang = "en"
+
+
+@router.post("/problems/{problem_id}/clarify")
+def clarify(problem_id: int, body: ClarifyIn, request: Request, db: Session = Depends(get_db),
+            kb: KB = Depends(get_kb)):
+    problem = _problem(db, problem_id)
+    _may_write(db, problem.farm, request)
+    try:
+        return services.answer_clarify(db, kb, problem, body.cue_id, body.answer, body.lang)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/problems/{problem_id}/escalate")
+def escalate(problem_id: int, request: Request, lang: Lang = "en", db: Session = Depends(get_db)):
+    problem = _problem(db, problem_id)
+    _may_write(db, problem.farm, request)
+    case = services.escalate(db, problem, "FARMER_REQUEST")
+    db.commit()
+    return {"case": services.case_brief(db, case), "message": services.msg("FARMER_REQUEST", lang)}
+
+
+@router.get("/problems/{problem_id}")
+def get_problem(problem_id: int, lang: Lang = "en", db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    return services.problem_view(db, kb, _problem(db, problem_id), lang)
+
+
+class FollowUpIn(BaseModel):
+    response: Literal["improved", "no_change", "got_worse"]
+    lang: Lang = "en"
+
+
+@router.get("/problems/{problem_id}/result")
+def problem_result(problem_id: int, lang: Lang = "en", db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """The photo result screen again in `lang` — for a language switch on it."""
+    try:
+        return services.result_view(db, kb, _problem(db, problem_id), lang)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/followups/{followup_id}")
+async def followup(
+    followup_id: int,
+    request: Request,
+    response: Literal["improved", "no_change", "got_worse"] = Form(...),
+    lang: Lang = Form("en"),
+    note: str | None = Form(None),
+    image: UploadFile | None = File(None),
+    db: Session = Depends(get_db),
+    kb: KB = Depends(get_kb),
+):
+    """How the crop is doing since the last advice.
+
+    "It got worse" sends this to a human, so it carries what the farmer can
+    give: a photograph where they can take one, and their own words either
+    way. Without them the office opened a case with an empty frame and a line
+    of generated text, which is not something anyone can act on."""
+    data = await _read_capped(image) if image is not None else None
+
+    def answer() -> dict:
+        fu = db.get(FollowUp, followup_id)
+        if fu is None:
+            raise HTTPException(404, "follow-up not found")
+        _may_write(db, db.get(Problem, fu.problem_id).farm if fu.problem_id else None, request)
+        if fu.response is not None:
+            raise HTTPException(409, "follow-up already answered")
+        return services.respond_followup(db, kb, fu, response, lang, image_bytes=data, note=note)
+
+    # The database work off the event loop: run here, every other request on
+    # the server waited behind one farmer's answer (the photo of a "worse" one
+    # included), which is how a tap came to take seconds.
+    return await run_in_threadpool(answer)
+
+
+@router.get("/farms/{farm_id}/alerts")
+def alerts(farm_id: int, lang: Lang = "en", db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    farm = _farm(db, farm_id)
+    rows = db.scalars(
+        select(Alert).where(Alert.farm_id == farm.id, Alert.season_no == farm.season_no)
+        .order_by(Alert.issued_on.desc(), Alert.id.desc())
+    ).all()
+    return [services.alert_view(kb, a, lang) for a in rows]
+
+
+class AlertOutcomeIn(BaseModel):
+    outcome: Literal["nothing_found", "found", "snoozed"]
+    lang: Lang = "en"
+
+
+@router.post("/alerts/{alert_id}/outcome")
+async def alert_outcome(
+    alert_id: int,
+    request: Request,
+    outcome: Literal["nothing_found", "found", "snoozed"] = Form(...),
+    lang: Lang = Form("en"),
+    note: str | None = Form(None),
+    image: UploadFile | None = File(None),
+    db: Session = Depends(get_db),
+    kb: KB = Depends(get_kb),
+):
+    """What the farmer found when they walked the field.
+
+    "I found it" on an inspection-tier pest goes straight to an officer, so it
+    takes the farmer's photograph and their words with it rather than arriving
+    as an empty case."""
+    data = await _read_capped(image) if image is not None else None
+
+    def record() -> dict:
+        alert = db.get(Alert, alert_id)
+        if alert is None:
+            raise HTTPException(404, "alert not found")
+        _may_write(db, db.get(Farm, alert.farm_id), request)
+        return services.record_alert_outcome(db, kb, alert, outcome, lang, image_bytes=data, note=note)
+
+    return await run_in_threadpool(record)   # off the event loop, as the follow-up above
+
+
+class HarvestIn(BaseModel):
+    harvested_on: date | None = None
+    note: str | None = Field(default=None, max_length=200)
+
+
+@router.post("/farms/{farm_id}/harvest")
+def harvest(farm_id: int, body: HarvestIn, request: Request, db: Session = Depends(get_db),
+            kb: KB = Depends(get_kb), lang: Lang = "en"):
+    """The season is over: the crop came off this field.
+
+    The field stays on the farmer's list. What was growing becomes a season in
+    its history, the risk engine stops warning about a crop that is no longer
+    there, and the days-after-sowing stop running away."""
+    farm = _own_farm(db, farm_id, request)
+    if body.harvested_on and body.harvested_on > date.today():
+        raise HTTPException(422, "a harvest cannot be in the future")
+    if body.harvested_on and body.harvested_on < farm.sowing_date:
+        raise HTTPException(422, "a harvest cannot be before the sowing")
+    services.close_season(db, farm, on=body.harvested_on, note=body.note)
+    return services.farm_view(kb, farm, lang)
+
+
+class SowIn(BaseModel):
+    crop: str
+    sowing_date: date
+    date_basis: Literal["sown", "transplanted"] = "sown"
+    variety: str | None = Field(default=None, max_length=80)
+
+
+@router.post("/farms/{farm_id}/sow")
+def sow(farm_id: int, body: SowIn, request: Request, db: Session = Depends(get_db),
+        kb: KB = Depends(get_kb), lang: Lang = "en"):
+    """The next season on the same field.
+
+    This is why a farm row is the field and not the sowing: a farmer who grows
+    rice again in June presses this, rather than registering the same plot a
+    second time and watching their list fill up with copies of it."""
+    farm = _own_farm(db, farm_id, request)
+    try:
+        services.sow_again(db, kb, farm, crop=body.crop, sowing_date=body.sowing_date,
+                           date_basis=body.date_basis, variety=body.variety)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    return services.farm_view(kb, farm, lang)
+
+
+@router.delete("/farms/{farm_id}", status_code=204)
+def remove_farm(farm_id: int, request: Request, db: Session = Depends(get_db)):
+    """Take a field off the farmer's list for good.
+
+    A farmer who did not know about sowing again may have registered the same
+    plot once per season; this is how those copies go away. It takes the
+    field's whole history with it, which is why the app asks twice."""
+    services.delete_farm(db, _own_farm(db, farm_id, request, destructive=True))
+    return Response(status_code=204)
+
+
+@router.post("/farms/{farm_id}/standing")
+def standing(farm_id: int, request: Request, db: Session = Depends(get_db),
+             kb: KB = Depends(get_kb), lang: Lang = "en"):
+    """The crop is still in the field, past the day its calendar expected.
+
+    A season end read off a crop calendar is a generalisation, and a field that
+    really is still standing must not have its warnings switched off on the
+    strength of one. This holds it open, and asks again in a month rather than
+    for ever."""
+    farm = _own_farm(db, farm_id, request)
+    services.still_standing(db, kb, farm)
+    return services.farm_view(kb, farm, lang)
+
+
+@router.post("/farms/{farm_id}/risk/run")
+def run_risk(farm_id: int, db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    return services.run_risk(db, kb, _farm(db, farm_id))
+
+
+class TrapIn(BaseModel):
+    target: str
+    trap_type: Literal["pheromone", "light", "yellow_sticky"] = "pheromone"
+    count: int = Field(ge=0, le=100000)
+    traps: int = Field(default=1, ge=1, le=100)
+    nights: int = Field(default=1, ge=1, le=14)
+    recorded_on: date | None = None
+
+
+@router.post("/farms/{farm_id}/traps", status_code=201)
+def add_trap(farm_id: int, body: TrapIn, request: Request,
+             db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    farm = _writable_farm(db, farm_id, request)
+    if body.target not in kb.targets or kb.targets[body.target]["crop"] != farm.crop:
+        raise HTTPException(422, f"{body.target} is not a {farm.crop} pest")
+    db.add(TrapReading(farm_id=farm.id, **body.model_dump(exclude={"recorded_on"}),
+                       recorded_on=body.recorded_on or date.today()))
+    db.commit()
+    return services.run_risk(db, kb, farm)
+
+
+@router.get("/farms/{farm_id}/traps")
+def list_traps(farm_id: int, db: Session = Depends(get_db)):
+    farm = _farm(db, farm_id)
+    rows = db.scalars(
+        select(TrapReading).where(TrapReading.farm_id == farm.id, TrapReading.season_no == farm.season_no)
+        .order_by(TrapReading.recorded_on.desc())
+    ).all()
+    return [{"id": r.id, "target": r.target, "trap_type": r.trap_type, "count": r.count, "traps": r.traps,
+             "nights": r.nights, "recorded_on": r.recorded_on.isoformat(),
+             "per_trap_night": round(r.count / (r.traps * r.nights), 1)} for r in rows]
+
+
+class SensorIn(BaseModel):
+    on: date
+    rh_max: float | None = Field(default=None, ge=0, le=100)
+    t_min: float | None = Field(default=None, ge=-10, le=55)
+    t_max: float | None = Field(default=None, ge=-10, le=55)
+    rain_mm: float | None = Field(default=None, ge=0, le=1000)
+    leaf_wetness_h: float | None = Field(default=None, ge=0, le=24)
+    soil_ph: float | None = Field(default=None, ge=3, le=11)
+    soil_moisture_pct: float | None = Field(default=None, ge=0, le=100)
+
+
+@router.post("/farms/{farm_id}/sensor", status_code=201)
+def add_sensor(farm_id: int, readings: list[SensorIn], request: Request,
+               db: Session = Depends(get_db)):
+    farm = _writable_farm(db, farm_id, request)
+    for r in readings:
+        row = db.scalar(select(SensorReading).where(SensorReading.farm_id == farm.id, SensorReading.on == r.on))
+        if row is None:
+            row = SensorReading(farm_id=farm.id, on=r.on)
+            db.add(row)
+        for k, v in r.model_dump(exclude={"on"}, exclude_unset=True).items():
+            setattr(row, k, v)  # only what the device sent; a pH-only reading keeps the day's weather
+    db.commit()
+    return {"stored": len(readings)}
+
+
+class LabelCheckIn(BaseModel):
+    farm_id: int
+    product: str = Field(min_length=1, max_length=120)
+    problem_id: int | None = None
+    # The problem the farmer picked to check against: any one the app knows for
+    # this field's crop, or "none" to check against the crop alone. Absent, the
+    # field's latest diagnosis is used, as before.
+    target: str | None = Field(default=None, max_length=60)
+    lang: Lang = "en"
+
+
+async def _read_capped(upload: UploadFile) -> bytes:
+    """Read an upload, refusing it the moment it goes past the cap.
+
+    `await upload.read()` with no argument returns the whole body, so the
+    server holds whatever was sent before it can decide the file is too big —
+    which makes "too large" an answer you have to buy the memory for. Read it a
+    chunk at a time instead and stop at the first chunk that crosses the line."""
+    chunks, total = [], 0
+    while True:
+        chunk = await upload.read(CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, "image too large (max 12 MB)")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _label_target(db: Session, kb: KB, farm: Farm, problem_id: int | None, target: str | None = None) -> str | None:
+    """The problem a spray is being checked against: the one the farmer picked,
+    else the problem named, else the field's latest open diagnosis. A healthy
+    result is no target at all.
+
+    A farmer may want to check a bottle against something other than the last
+    photo: a problem a neighbour has, or one the extension officer warned of.
+    So any problem the app knows for this field's crop can be picked, and
+    "none" checks the product against the crop alone. One for another crop is
+    refused: the crop check and the problem check must agree on the field.
+
+    The problem id arrives in the body, where the router's ownership check
+    cannot see it — that check reads the URL. So it is checked here: naming
+    somebody else's problem would otherwise answer which disease is on their
+    field, which is the one thing a farmer's record is supposed to keep."""
+    if target is not None:
+        if target == "none":
+            return None
+        t = kb.targets.get(target)
+        if t is None or t["crop"] != farm.crop:
+            raise HTTPException(422, "that problem is not one of this crop's")
+    elif problem_id is not None:
+        problem = _problem(db, problem_id)
+        if problem.farm_id != farm.id:
+            raise HTTPException(404, "problem not found")
+        target = problem.target
+    else:
+        latest = db.scalar(select(Problem).where(
+            Problem.farm_id == farm.id, Problem.season_no == farm.season_no,
+            Problem.status == "open", Problem.target.is_not(None)
+        ).order_by(Problem.id.desc()))
+        target = latest.target if latest else None
+    return None if target and target.endswith("_healthy") else target
+
+
+@router.post("/labelcheck")
+def label_check(body: LabelCheckIn, request: Request, db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    # Reading the label of a bottle writes nothing: labelcheck.check is a
+    # knowledge-base lookup with no database in it at all, and its sibling
+    # /labelcheck/note has always taken the read gate. This one asked for write
+    # permission, so the shared demo field refused it — and the screen, finding
+    # the field read-only, hid the spray check altogether. A judge pressing
+    # "Demo farmer" could not see the one feature whose whole point is that it
+    # can only ever say no.
+    farm = _farm(db, body.farm_id)
+    auth.check_farm(auth.signed_in(request, db), farm)
+    target = _label_target(db, kb, farm, body.problem_id, body.target)
+    out = labelcheck.check(kb, body.product, farm.crop, target, body.lang) | {"target": target}
+    # The verified verdict never waits on a model. When we hold no record of
+    # what was typed, the app asks /labelcheck/note separately for the AI's
+    # explanation of what it is — so a slow model delays one extra line, not
+    # the answer the farmer came for.
+    out["note_available"] = out["tone"] == "unknown" and llm.enabled()
+    return out
+
+
+NOTE_TIMEOUT_S = 25.0
+"""The model took 5.6-9.1 s per note on a busy day (2.6 s median when first
+measured), so the 10 s bar Krishi uses dropped some notes at random. This call
+runs after the verdict is already on screen, so it can afford to wait."""
+NOTE_CACHE_S = 24 * 3600
+
+
+@router.post("/labelcheck/note")
+def label_note(body: LabelCheckIn, request: Request, db: Session = Depends(get_db), kb: KB = Depends(get_kb)):
+    """What an unrecognised input actually is — "water is not a pesticide",
+    "kerosene is a fuel and can harm the crop". It explains only:
+    labelcheck.safe_suggestion drops any reply that names a chemical or carries
+    a dose, and the verified refusal from /labelcheck is never replaced."""
+    farm = _farm(db, body.farm_id)
+    auth.check_farm(auth.signed_in(request, db), farm)
+    target = _label_target(db, kb, farm, body.problem_id, body.target)
+    if labelcheck.check(kb, body.product, farm.crop, target, body.lang)["tone"] != "unknown":
+        return {"suggestion": None}  # a product we know about gets the verified answer only
+    limit(f"labelnote:{farm.id}", 30, 60)
+    word = " ".join(body.product.lower().split())
+    key = f"labelnote:{farm.crop}:{target}:{body.lang}:{word}"
+    hit = cache.get_json(key)
+    if hit is not None:
+        return {"suggestion": hit or None}
+    # Written in English — fast, and the only language the safety guard reads —
+    # then translated (Bhashini) into the farmer's language. One English note
+    # serves every language; a failed translation shows the English.
+    en_key = f"labelnote:{farm.crop}:{target}:en:{word}"
+    note = cache.get_json(en_key)
+    if not note:
+        problem = tr(kb.targets[target]["names"], "en") if target else "not diagnosed yet"
+        for _ in range(2):  # one retry: an empty reply is usually a busy server, not a refusal
+            note = labelcheck.safe_suggestion(kb, llm.suggest(
+                body.product, tr(kb.crops[farm.crop]["names"], "en"), problem, "en",
+                timeout=NOTE_TIMEOUT_S))
+            if note:
+                break
+        if note:
+            cache.set_json(en_key, note, NOTE_CACHE_S)
+    if note and body.lang != "en":
+        try:
+            note = voice.translate(note, "en", body.lang) or note
+            cache.set_json(key, note, NOTE_CACHE_S)
+        except Exception as e:  # noqa: BLE001 — English beats no note at all
+            log.warning("AI note not translated to %s: %s", body.lang, e)
+    return {"suggestion": note}

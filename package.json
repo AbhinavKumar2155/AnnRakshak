@@ -1,0 +1,10 @@
+{
+  "name": "annrakshak",
+  "private": true,
+  "workspaces": [
+    "frontend/landing"
+  ],
+  "scripts": {
+    "dev:landing": "npm run dev -w frontend/landing"
+  }
+}
