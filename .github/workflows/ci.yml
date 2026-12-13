@@ -120,9 +120,10 @@ jobs:
           fetch-depth: 0 # scan every commit, not just the last
 
       - name: Scan history for secrets
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # Scan all reachable history, including root commits and merged branches.
+        uses: docker://ghcr.io/gitleaks/gitleaks:v8.24.3
+        with:
+          args: git --redact --log-opts=--all
 
       - name: No files that must never be committed
         run: |
